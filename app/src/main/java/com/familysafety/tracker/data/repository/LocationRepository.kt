@@ -103,7 +103,7 @@ class LocationRepository(private val context: Context) {
     private var currentUserMember: FamilyMember? = null
     private val remoteMembersMap = ConcurrentHashMap<String, FamilyMember>()
 
-    private val realtimeSync: RealtimeSyncManager
+    private lateinit var realtimeSync: RealtimeSyncManager
     val syncConnectionState: StateFlow<SyncConnectionState>
 
     init {
