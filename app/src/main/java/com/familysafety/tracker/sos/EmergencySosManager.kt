@@ -22,28 +22,28 @@ object EmergencySosManager {
         batteryPct: Int,
         emergencyNumbers: List<String>
     ) {
-        // 1. Provide tactile SOS vibration feedback
         vibrateSosPattern(context)
 
         val repository = FamilySafetyApp.instance.repository
         val isConnected = repository.isOnline()
         val mapsLink = "https://maps.google.com/?q=$latitude,$longitude"
-        val message = "🚨 EMERGENCY SOS! I need immediate help. My current location is: $mapsLink (Battery: $batteryPct%)"
+        val message = "EMERGENCY SOS! I need help immediately. My current location: $mapsLink (Battery: $batteryPct%)"
 
         CoroutineScope(Dispatchers.Main).launch {
             if (isConnected) {
-                // Online: Trigger cloud webhook / push notification
                 val cloudSuccess = withContext(Dispatchers.IO) {
-                    sendCloudSosAlert(latitude, longitude, batteryPct)
+                    repository.sendSosViaRealtimeSync(latitude, longitude, batteryPct)
                 }
                 if (cloudSuccess) {
-                    Toast.makeText(context, "SOS Alert sent to family network via Cloud!", Toast.LENGTH_LONG).show()
+                    Toast.makeText(
+                        context,
+                        "SOS Alert broadcast to your connected Family Circle!",
+                        Toast.LENGTH_LONG
+                    ).show()
                 } else {
-                    // Cloud push failed -> Fallback to SMS
                     fallbackToSendSms(context, emergencyNumbers, message)
                 }
             } else {
-                // Completely Offline: Direct SMS Fallback
                 fallbackToSendSms(context, emergencyNumbers, message)
             }
         }
@@ -51,7 +51,11 @@ object EmergencySosManager {
 
     private fun fallbackToSendSms(context: Context, emergencyNumbers: List<String>, message: String) {
         if (emergencyNumbers.isEmpty()) {
-            Toast.makeText(context, "Offline SOS triggered, but no emergency contacts configured!", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                context,
+                "Offline SOS triggered! Add emergency phone numbers in Settings for SMS fallback.",
+                Toast.LENGTH_LONG
+            ).show()
             return
         }
 
@@ -69,17 +73,19 @@ object EmergencySosManager {
                     smsManager.sendTextMessage(cleanNumber, null, message, null, null)
                 }
             }
-            Toast.makeText(context, "Internet offline. Emergency SMS sent with GPS coordinates!", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                context,
+                "Internet offline. Emergency SMS sent with GPS coordinates!",
+                Toast.LENGTH_LONG
+            ).show()
         } catch (e: Exception) {
             e.printStackTrace()
-            Toast.makeText(context, "Failed to send SMS fallback: ${e.localizedMessage}", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                context,
+                "Failed to send SMS fallback: ${e.localizedMessage}",
+                Toast.LENGTH_LONG
+            ).show()
         }
-    }
-
-    private suspend fun sendCloudSosAlert(lat: Double, lng: Double, battery: Int): Boolean {
-        // Connect to Firebase or custom backend endpoint
-        // Returns true if dispatched successfully
-        return true
     }
 
     private fun vibrateSosPattern(context: Context) {
@@ -91,7 +97,7 @@ object EmergencySosManager {
             } else {
                 @Suppress("DEPRECATION")
                 val vibrator = context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
-                vibrator?.vibrate(pattern, -1)
+                vibrator?.vibrate(VibrationEffect.createWaveform(pattern, -1))
             }
         } catch (e: Exception) {
             e.printStackTrace()

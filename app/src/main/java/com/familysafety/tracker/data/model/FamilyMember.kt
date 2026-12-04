@@ -24,5 +24,17 @@ data class FamilyMember(
     val activityType: ActivityType,
     val lastUpdated: Long,
     val isOnline: Boolean,
-    val isCurrentUser: Boolean = false
+    val isCurrentUser: Boolean = false,
+    val circleCode: String = "",
+    val receivedAt: Long = System.currentTimeMillis()
+)
+
+data class SosAlert(
+    val senderId: String,
+    val senderName: String,
+    val latitude: Double,
+    val longitude: Double,
+    val batteryLevel: Int,
+    val timestamp: Long,
+    val circleCode: String
 )

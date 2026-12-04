@@ -1,6 +1,10 @@
 package com.familysafety.tracker.ui.screens
 
-import android.content.Context
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -17,7 +21,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Phone
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -26,6 +32,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -42,9 +49,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.familysafety.tracker.data.repository.LocationRepository
 import com.familysafety.tracker.service.LocationTrackingService
+import com.familysafety.tracker.sync.SyncConnectionState
 import com.familysafety.tracker.ui.theme.AccentRed
+import com.familysafety.tracker.ui.theme.BatteryGreen
 import com.familysafety.tracker.ui.theme.PrimaryBlue
 import kotlinx.coroutines.launch
 
@@ -59,9 +69,28 @@ fun SettingsScreen(
     val context = LocalContext.current
     val coroutineScope = rememberCoroutineScope()
     val unsyncedCount by repository.unsyncedCountFlow.collectAsState(initial = 0)
+    val syncState by repository.syncConnectionState.collectAsState()
+    val myCircleCode by repository.myCircleCode.collectAsState()
+    val connectedCircles by repository.connectedCircles.collectAsState()
 
     var newContactNumber by remember { mutableStateOf("") }
     var isTrackingEnabled by remember { mutableStateOf(true) }
+
+    var hasBgLocation by remember {
+        mutableStateOf(
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ContextCompat.checkSelfPermission(
+                    context, Manifest.permission.ACCESS_BACKGROUND_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
+            } else true
+        )
+    }
+
+    val bgLocationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasBgLocation = granted
+    }
 
     LazyColumn(
         modifier = modifier
@@ -77,37 +106,90 @@ fun SettingsScreen(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Background Location Sharing",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background Location Tracking",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Streams live location, battery %, and activity state with adaptive power saving.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
+                        }
+                        Switch(
+                            checked = isTrackingEnabled,
+                            onCheckedChange = { enabled ->
+                                isTrackingEnabled = enabled
+                                if (enabled) {
+                                    LocationTrackingService.startService(context)
+                                } else {
+                                    LocationTrackingService.stopService(context)
+                                }
+                            },
+                            colors = SwitchDefaults.colors(checkedThumbColor = PrimaryBlue)
                         )
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasBgLocation) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = {
+                                bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                            },
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(Icons.Default.MyLocation, contentDescription = null)
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Enable 'Allow all the time' Location")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Section: Real-Time Circle Connection
+        item {
+            Card(
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Text(
+                        text = "Real-Time Circle Connection",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = "Status: ${syncState.name} • Primary Code: $myCircleCode",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = if (syncState == SyncConnectionState.CONNECTED) BatteryGreen else PrimaryBlue
+                    )
+                    if (connectedCircles.size > 1) {
                         Text(
-                            text = "Streams location, battery %, and activity state in background with adaptive power management.",
+                            text = "Joined Circles: ${connectedCircles.joinToString(", ")}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                         )
                     }
-                    Switch(
-                        checked = isTrackingEnabled,
-                        onCheckedChange = { enabled ->
-                            isTrackingEnabled = enabled
-                            if (enabled) {
-                                LocationTrackingService.startService(context)
-                            } else {
-                                LocationTrackingService.stopService(context)
-                            }
-                        },
-                        colors = SwitchDefaults.colors(checkedThumbColor = PrimaryBlue)
-                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    OutlinedButton(
+                        onClick = { repository.generateNewPrimaryCircle() },
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null)
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Generate New Private Code")
+                    }
                 }
             }
         }
@@ -121,13 +203,13 @@ fun SettingsScreen(
             ) {
                 Column(modifier = Modifier.padding(16.dp)) {
                     Text(
-                        text = "Offline Queue & Synchronization",
+                        text = "Offline Queue & Auto-Sync",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Pending points stored offline in Room Database: $unsyncedCount",
+                        text = "Pending offline points queued in local Room DB: $unsyncedCount",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                     )
@@ -143,7 +225,7 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.Sync, contentDescription = null)
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Force Sync Now")
+                        Text("Sync Offline Queue Now")
                     }
                 }
             }
@@ -165,7 +247,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "If an SOS is triggered while mobile data is disconnected, these phone numbers will receive immediate SMS with your GPS coordinates.",
+                        text = "When internet is unavailable, SOS automatically sends an SMS with your GPS coordinates to these numbers.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
                     )
@@ -179,7 +261,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = newContactNumber,
                             onValueChange = { newContactNumber = it },
-                            label = { Text("Phone Number (+1...)") },
+                            label = { Text("Phone Number (+91...)") },
                             modifier = Modifier.weight(1f),
                             singleLine = true
                         )

@@ -14,6 +14,9 @@ room = "2.6.1"
 workManager = "2.9.0"
 coroutines = "1.8.1"
 materialIconsExtended = "1.6.8"
+pahoMqtt = "1.2.5"
+zxingCore = "3.5.3"
+zxingEmbedded = "4.3.0"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -34,15 +37,22 @@ androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-toolin
 # Location Services (Fused Location & Activity Recognition)
 play-services-location = { group = "com.google.android.gms", name = "play-services-location", version.ref = "playServicesLocation" }
 
-# OpenStreetMap (Zero API Key, 100% Free & Offline-Ready)
+# OpenStreetMap (OSMDroid - 100% Free, No API Key, Built-in Offline Tile Caching)
 osmdroid-android = { group = "org.osmdroid", name = "osmdroid-android", version.ref = "osmdroid" }
+
+# Real-Time Multi-User Sync (Pure Java MQTT v3 over TLS/WSS)
+paho-mqttv3 = { group = "org.eclipse.paho", name = "org.eclipse.paho.client.mqttv3", version.ref = "pahoMqtt" }
+
+# QR Code Generation & Scanning
+zxing-core = { group = "com.google.zxing", name = "core", version.ref = "zxingCore" }
+zxing-android-embedded = { group = "com.journeyapps", name = "zxing-android-embedded", version.ref = "zxingEmbedded" }
 
 # Room Local Database
 room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
 room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
 room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
 
-# WorkManager for Background Offline Sync
+# WorkManager (Offline Background Sync)
 work-runtime-ktx = { group = "androidx.work", name = "work-runtime-ktx", version.ref = "workManager" }
 
 # Coroutines

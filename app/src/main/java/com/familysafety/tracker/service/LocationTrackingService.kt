@@ -1,13 +1,16 @@
 package com.familysafety.tracker.service
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Notification
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.location.Location
 import android.os.BatteryManager
@@ -15,6 +18,11 @@ import android.os.Build
 import android.os.IBinder
 import android.os.Looper
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.familysafety.tracker.FamilySafetyApp
+import com.familysafety.tracker.R
+import com.familysafety.tracker.data.model.ActivityType
+import com.familysafety.tracker.ui.MainActivity
 import com.google.android.gms.location.ActivityRecognition
 import com.google.android.gms.location.ActivityRecognitionClient
 import com.google.android.gms.location.FusedLocationProviderClient
@@ -23,18 +31,15 @@ import com.google.android.gms.location.LocationRequest
 import com.google.android.gms.location.LocationResult
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
-import com.familysafety.tracker.FamilySafetyApp
-import com.familysafety.tracker.R
-import com.familysafety.tracker.data.model.ActivityType
-import com.familysafety.tracker.ui.MainActivity
+import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 class LocationTrackingService : Service() {
 
-    private val serviceScope = CoroutineScope(Dispatchers.IO + Job())
+    private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var activityRecognitionClient: ActivityRecognitionClient
 
@@ -54,7 +59,7 @@ class LocationTrackingService : Service() {
             }
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
             lastKnownIsCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
-                                  status == BatteryManager.BATTERY_STATUS_FULL
+                status == BatteryManager.BATTERY_STATUS_FULL
 
             updateForegroundNotification()
         }
@@ -87,7 +92,17 @@ class LocationTrackingService : Service() {
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         activityRecognitionClient = ActivityRecognition.getClient(this)
 
-        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val stickyBattery = registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        if (stickyBattery != null) {
+            val level = stickyBattery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = stickyBattery.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (level >= 0 && scale > 0) {
+                lastKnownBatteryLevel = (level * 100) / scale
+            }
+            val status = stickyBattery.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            lastKnownIsCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -97,11 +112,8 @@ class LocationTrackingService : Service() {
             ACTION_UPDATE_ACTIVITY -> {
                 val activityName = intent.getStringExtra(EXTRA_ACTIVITY_TYPE)
                 if (activityName != null) {
-                    val newActivity = try {
-                        ActivityType.valueOf(activityName)
-                    } catch (e: Exception) {
-                        ActivityType.UNKNOWN
-                    }
+                    val newActivity = runCatching { ActivityType.valueOf(activityName) }
+                        .getOrDefault(ActivityType.UNKNOWN)
                     if (newActivity != currentActivity) {
                         currentActivity = newActivity
                         restartLocationUpdatesWithDynamicInterval()
@@ -109,13 +121,33 @@ class LocationTrackingService : Service() {
                     }
                 }
             }
+            else -> startTracking()
         }
         return START_STICKY
     }
 
+    private fun hasAnyLocationPermission(): Boolean {
+        val fine = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val coarse = ContextCompat.checkSelfPermission(
+            this, Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        return fine || coarse
+    }
+
     @SuppressLint("MissingPermission")
     private fun startTracking() {
-        if (isTracking) return
+        if (!hasAnyLocationPermission()) {
+            stopSelf()
+            return
+        }
+
+        if (isTracking) {
+            // Even if already running, fetch an immediate high-accuracy location refresh
+            fetchImmediateLocationFix()
+            return
+        }
         isTracking = true
 
         val notification = createNotification()
@@ -129,12 +161,49 @@ class LocationTrackingService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        getSharedPreferences("family_circle_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean("service_was_running", true).apply()
+
+        fetchImmediateLocationFix()
         requestLocationUpdates()
         requestActivityRecognitionUpdates()
     }
 
+    @SuppressLint("MissingPermission")
+    private fun fetchImmediateLocationFix() {
+        try {
+            val cts = CancellationTokenSource()
+            fusedLocationClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
+                .addOnSuccessListener { loc ->
+                    if (loc != null) {
+                        lastLocation = loc
+                        serviceScope.launch {
+                            FamilySafetyApp.instance.repository.recordUserLocation(
+                                latitude = loc.latitude,
+                                longitude = loc.longitude,
+                                accuracy = loc.accuracy,
+                                speed = loc.speed,
+                                bearing = loc.bearing,
+                                batteryLevel = lastKnownBatteryLevel,
+                                isCharging = lastKnownIsCharging,
+                                activityType = currentActivity
+                            )
+                        }
+                    }
+                }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
     private fun stopTracking() {
-        if (!isTracking) return
+        getSharedPreferences("family_circle_prefs", Context.MODE_PRIVATE)
+            .edit().putBoolean("service_was_running", false).apply()
+
+        if (!isTracking) {
+            stopSelf()
+            return
+        }
         isTracking = false
         fusedLocationClient.removeLocationUpdates(locationCallback)
         removeActivityRecognitionUpdates()
@@ -144,6 +213,7 @@ class LocationTrackingService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun requestLocationUpdates() {
+        if (!hasAnyLocationPermission()) return
         val request = createAdaptiveLocationRequest(currentActivity)
         fusedLocationClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
     }
@@ -157,24 +227,24 @@ class LocationTrackingService : Service() {
     private fun createAdaptiveLocationRequest(activity: ActivityType): LocationRequest {
         return when (activity) {
             ActivityType.IN_VEHICLE -> {
-                // Driving: Higher accuracy & fast interval (5 sec)
+                // Driving: High accuracy & rapid real-time updates (5s)
                 LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5_000L)
-                    .setMinUpdateDistanceMeters(10f)
+                    .setMinUpdateDistanceMeters(5f)
                     .setMinUpdateIntervalMillis(3_000L)
                     .build()
             }
             ActivityType.WALKING, ActivityType.RUNNING, ActivityType.ON_BICYCLE -> {
-                // Moving moderately: Balanced accuracy (15 sec)
-                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 15_000L)
-                    .setMinUpdateDistanceMeters(5f)
-                    .setMinUpdateIntervalMillis(8_000L)
+                // Moving moderately: High accuracy every 8 seconds
+                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 8_000L)
+                    .setMinUpdateDistanceMeters(3f)
+                    .setMinUpdateIntervalMillis(5_000L)
                     .build()
             }
             else -> {
-                // Still / Stationary: Battery saving (60 sec)
-                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 60_000L)
-                    .setMinUpdateDistanceMeters(20f)
-                    .setMinUpdateIntervalMillis(30_000L)
+                // Stationary: Balanced power every 20s (minUpdateDistance = 0 so heartbeat timestamp stays live)
+                LocationRequest.Builder(Priority.PRIORITY_BALANCED_POWER_ACCURACY, 20_000L)
+                    .setMinUpdateDistanceMeters(0f)
+                    .setMinUpdateIntervalMillis(10_000L)
                     .build()
             }
         }
@@ -182,30 +252,44 @@ class LocationTrackingService : Service() {
 
     @SuppressLint("MissingPermission")
     private fun requestActivityRecognitionUpdates() {
-        val intent = Intent(this, ActivityTransitionReceiver::class.java).apply {
-            action = "com.familysafety.tracker.ACTION_ACTIVITY_UPDATE"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val granted = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.ACTIVITY_RECOGNITION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
         }
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-        } else {
-            PendingIntent.FLAG_UPDATE_CURRENT
+        try {
+            val intent = Intent(this, ActivityTransitionReceiver::class.java).apply {
+                action = "com.familysafety.tracker.ACTION_ACTIVITY_UPDATE"
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getBroadcast(this, 101, intent, flags)
+            activityRecognitionClient.requestActivityUpdates(15_000L, pendingIntent)
+        } catch (e: Exception) {
+            e.printStackTrace()
         }
-        val pendingIntent = PendingIntent.getBroadcast(this, 101, intent, flags)
-        activityRecognitionClient.requestActivityUpdates(15_000L, pendingIntent)
     }
 
     private fun removeActivityRecognitionUpdates() {
-        val intent = Intent(this, ActivityTransitionReceiver::class.java).apply {
-            action = "com.familysafety.tracker.ACTION_ACTIVITY_UPDATE"
-        }
-        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_MUTABLE
-        } else {
-            PendingIntent.FLAG_NO_CREATE
-        }
-        val pendingIntent = PendingIntent.getBroadcast(this, 101, intent, flags)
-        if (pendingIntent != null) {
-            activityRecognitionClient.removeActivityUpdates(pendingIntent)
+        try {
+            val intent = Intent(this, ActivityTransitionReceiver::class.java).apply {
+                action = "com.familysafety.tracker.ACTION_ACTIVITY_UPDATE"
+            }
+            val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_NO_CREATE
+            }
+            val pendingIntent = PendingIntent.getBroadcast(this, 101, intent, flags)
+            if (pendingIntent != null) {
+                activityRecognitionClient.removeActivityUpdates(pendingIntent)
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
         }
     }
 
@@ -236,14 +320,18 @@ class LocationTrackingService : Service() {
     private fun updateForegroundNotification() {
         if (!isTracking) return
         val notification = createNotification()
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.notify(NOTIFICATION_ID, notification)
     }
 
     override fun onDestroy() {
         super.onDestroy()
-        unregisterReceiver(batteryReceiver)
-        stopTracking()
+        runCatching { unregisterReceiver(batteryReceiver) }
+        if (isTracking) {
+            isTracking = false
+            fusedLocationClient.removeLocationUpdates(locationCallback)
+            removeActivityRecognitionUpdates()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -256,6 +344,14 @@ class LocationTrackingService : Service() {
         const val EXTRA_ACTIVITY_TYPE = "extra_activity_type"
 
         fun startService(context: Context) {
+            val fine = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.ACCESS_FINE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            val coarse = ContextCompat.checkSelfPermission(
+                context, Manifest.permission.ACCESS_COARSE_LOCATION
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!fine && !coarse) return
+
             val intent = Intent(context, LocationTrackingService::class.java).apply {
                 action = ACTION_START_TRACKING
             }

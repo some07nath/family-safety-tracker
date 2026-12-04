@@ -20,6 +20,12 @@
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <uses-permission android:name="com.google.android.gms.permission.ACTIVITY_RECOGNITION" />
 
+    <!-- Camera for QR Code Scanning -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
     <!-- Emergency SOS SMS Fallback -->
     <uses-permission android:name="android.permission.SEND_SMS" />
     <uses-permission android:name="android.permission.VIBRATE" />
@@ -39,8 +45,6 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.FamilySafetyTracker"
         tools:targetApi="34">
-
-
 
         <!-- Main UI Activity -->
         <activity
@@ -67,6 +71,16 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="com.familysafety.tracker.ACTION_ACTIVITY_UPDATE" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Boot Receiver to Resume Tracking After Reboot -->
+        <receiver
+            android:name=".service.BootCompletedReceiver"
+            android:enabled="true"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
 

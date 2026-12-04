@@ -13,7 +13,10 @@ class LocationSyncWorker(
     override suspend fun doWork(): Result {
         val repository = FamilySafetyApp.instance.repository
         return try {
-            val syncedCount = repository.syncPendingLocations()
+            if (!repository.isOnline()) {
+                return Result.retry()
+            }
+            repository.syncPendingLocations()
             Result.success()
         } catch (e: Exception) {
             e.printStackTrace()

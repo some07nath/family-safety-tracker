@@ -1,90 +1,40 @@
 # Family Safety & Real-Time Location Tracker (Android)
 
-A modern Android application built with **Jetpack Compose**, **Google Maps**, **Room Local Database**, **WorkManager**, and **Google Play Services (Fused Location & Activity Recognition)**.
+A modern Android application built with **Jetpack Compose**, **OpenStreetMap (OSMDroid)**, **Room Local Database**, **WorkManager**, **Encrypted MQTT Real-Time Sync**, and **QR / Invite Code Pairing**.
 
 ---
 
 ## 🌟 Features Implemented
 
-1. **Real-Time Google Maps Location Sharing:**
-   - Multi-member live map tracking with smooth camera transitions and custom status markers.
-   - Adaptive GPS polling intervals to maximize battery life (e.g., 5s during driving, 60s when stationary).
+1. **Immediate Real-Time Location on Launch:**
+   - Automatically locks your live GPS coordinates as soon as the app opens, centers the map on your position with a live accuracy halo, and updates continuously as you move.
 
-2. **Offline Data Storage & Auto-Sync Engine:**
-   - When internet connectivity is lost, timestamped location points are queued locally inside an encrypted **Room SQLite Database**.
-   - When internet connectivity restores, **WorkManager** automatically uploads the queued points in the background.
+2. **Connect via Invite Code or QR Code:**
+   - Every user has a private Family Invite Code (e.g. `FS-XXXX-XXXX`) and scannable QR Code.
+   - Scan a family member's QR code using the built-in camera scanner or enter their invite code manually to link accounts and start sharing live location mutually.
 
-3. **Multi-Member Family Circle:**
-   - Dedicated family view showing all circle members.
-   - Live location coordinates, distance, heading, and last update relative timestamps.
+3. **Real-Time Multi-User Location Sharing (AES-256-GCM Encrypted):**
+   - Connected family members share live GPS coordinates, speed, activity state, and battery level in real time over TLS/WSS with end-to-end payload encryption derived from the circle code.
 
-4. **Emergency SOS with Automatic SMS Fallback:**
-   - Prominent Emergency SOS button with a 5-second countdown to avoid accidental triggers.
-   - Sends a high-priority cloud emergency alert when online.
-   - **Offline SMS Fallback:** If internet is down, automatically dispatches an SMS with Google Maps coordinates and battery percentage to predefined emergency contacts.
+4. **Online / Offline Presence & Last Known Online Location:**
+   - Displays live **`Online`** (green) or **`Offline`** (grey) status for every connected member using MQTT presence + Last Will and Testament (LWT) + heartbeat checks.
+   - When a member goes offline, their **last known location while online** and timestamp (`Last online: ...`) remain visible on the map and in the Family list (persisted locally in Room DB).
 
-5. **Battery & Charging Telemetry:**
-   - Displays real-time battery percentage and charging status (⚡) for every family member.
+5. **Offline Storage & Auto-Sync Engine:**
+   - When your own internet connection drops, location points queue locally in **Room SQLite Database** and automatically upload via **WorkManager** when connectivity restores.
 
-6. **Activity State Recognition:**
-   - Detects whether each family member is **Stationary (Still)**, **Walking**, **Running**, **Cycling**, or **In Vehicle (Driving)**.
-   - Displays current activity badges and vehicle speeds (km/h).
+6. **Emergency SOS with Automatic SMS Fallback:**
+   - Broadcasts an instant high-priority SOS alert to all connected family members when online.
+   - Automatically sends an emergency SMS with Google Maps coordinates to configured emergency numbers when internet is offline.
 
 7. **Timeline & Route Playback:**
-   - Historic route visualization on Google Maps with start/end markers and polylines.
-   - Interactive time slider scrubber with Play/Pause animation simulating member movements throughout the day.
+   - Plays back real recorded routes for Today for you or any connected member, including automatic dwell-stop detection.
 
 ---
 
-## 🚀 How to Build the APK on GitHub
+## 🚀 Building the APK via GitHub Actions
 
-This repository is pre-configured with **GitHub Actions** (`.github/workflows/build-apk.yml`) to automatically compile and build the Android APK without needing Android Studio or SDK installed locally.
-
-### Step 1: Initialize Git and Push to GitHub
-
-Open a terminal or command prompt in this project folder and run:
-
-```bash
-# 1. Initialize git repository
-git init -b main
-
-# 2. Add all project files
-git add .
-
-# 3. Commit the changes
-git commit -m "Initial commit: Family Safety Android App with CI/CD"
-
-# 4. Link to your GitHub repository (replace with your repo URL)
-git remote add origin https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
-
-# 5. Push to GitHub
-git push -u origin main
-```
-
-### Step 2: Download Your Built APK
-
-1. Go to your repository on **GitHub**.
-2. Click on the **Actions** tab at the top.
-3. You will see the **Build Android APK** workflow running.
-4. Once completed (typically 2-4 minutes), click on the workflow run.
-5. Under the **Artifacts** section at the bottom, click on **FamilySafety-Debug-APK** to download the ready-to-install `.apk` file!
-6. Transfer the `.apk` file to your Android phone and tap to install.
-
----
-
-## 🗺️ Free OpenStreetMap (Zero API Key Needed!)
-
-The app uses **OpenStreetMap (OSMDroid)** for map rendering:
-- **100% Free & Open Source**: No Google Cloud account, billing, or credit card required.
-- **Zero API Keys**: Maps and street tiles render immediately upon launching the app.
-- **Built-in Offline Tile Caching**: Previously viewed map tiles are cached locally for offline navigation.
-
----
-
-## 📱 Tech Stack & Libraries
-- **Language:** Kotlin 1.9.24
-- **UI Framework:** Jetpack Compose with Material Design 3
-- **Local Persistence:** Room Database 2.6.1
-- **Background Synchronization:** Android Jetpack WorkManager 2.9.0
-- **Location & Sensors:** Google Play Services Fused Location & Activity Recognition
-- **CI/CD:** GitHub Actions runner with Temurin JDK 17 & Gradle 8.7
+GitHub Actions (`.github/workflows/build-apk.yml`) automatically builds the APK on every push to `main`:
+1. Open the **Actions** tab on GitHub.
+2. Select the latest **Build Android APK** run.
+3. Download **`FamilySafety-Debug-APK`** from the **Artifacts** section and extract `app-debug.apk`.
