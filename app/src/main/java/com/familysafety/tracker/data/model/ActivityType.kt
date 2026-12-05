@@ -9,14 +9,14 @@ enum class ActivityType(val displayName: String) {
     UNKNOWN("Unknown");
 
     companion object {
-        fun fromDetectedActivity(type: Int): ActivityType {
-            return when (type) {
-                com.google.android.gms.location.DetectedActivity.STILL -> STILL
-                com.google.android.gms.location.DetectedActivity.WALKING -> WALKING
-                com.google.android.gms.location.DetectedActivity.RUNNING -> RUNNING
-                com.google.android.gms.location.DetectedActivity.ON_BICYCLE -> ON_BICYCLE
-                com.google.android.gms.location.DetectedActivity.IN_VEHICLE -> IN_VEHICLE
-                else -> UNKNOWN
+        fun fromSpeedKmh(speedKmh: Float): ActivityType {
+            return when {
+                speedKmh.isNaN() || speedKmh < 0f -> UNKNOWN
+                speedKmh < 1.5f -> STILL
+                speedKmh < 7.5f -> WALKING
+                speedKmh < 14.0f -> RUNNING
+                speedKmh < 28.0f -> ON_BICYCLE
+                else -> IN_VEHICLE
             }
         }
     }

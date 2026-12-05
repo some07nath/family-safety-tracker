@@ -1,10 +1,7 @@
 package com.familysafety.tracker.sync
 
-import com.familysafety.tracker.data.local.OfflineLocationEntity
 import com.familysafety.tracker.data.model.ActivityType
 import com.familysafety.tracker.data.model.FamilyMember
-import com.familysafety.tracker.data.model.LocationPoint
-import com.familysafety.tracker.data.model.SosAlert
 import com.familysafety.tracker.util.CircleCrypto
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,13 +14,13 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import org.eclipse.paho.client.mqttv3.IMqttDeliveryToken
 import org.eclipse.paho.client.mqttv3.MqttCallbackExtended
 import org.eclipse.paho.client.mqttv3.MqttClient
 import org.eclipse.paho.client.mqttv3.MqttConnectOptions
 import org.eclipse.paho.client.mqttv3.MqttMessage
 import org.eclipse.paho.client.mqttv3.persist.MemoryPersistence
-import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.charset.StandardCharsets
 
@@ -37,8 +34,6 @@ class RealtimeSyncManager(
     private val userId: String,
     private val onMemberLocationReceived: (member: FamilyMember, isRetained: Boolean) -> Unit,
     private val onMemberPresenceReceived: (userId: String, circleCode: String, isOnline: Boolean, timestamp: Long) -> Unit,
-    private val onMemberHistoryBatchReceived: (memberId: String, points: List<LocationPoint>) -> Unit,
-    private val onSosReceived: (SosAlert) -> Unit,
     private val onConnectedReady: () -> Unit
 ) {
 
@@ -59,6 +54,10 @@ class RealtimeSyncManager(
 
     @Volatile
     private var topicHashToCircle: Map<String, String> = emptyMap()
+
+    @Volatile
+    private var shouldMaintainConnection: Boolean = false
+
     private var reconnectJob: Job? = null
 
     private val brokerEndpoints = listOf(
@@ -69,24 +68,33 @@ class RealtimeSyncManager(
 
     fun isConnected(): Boolean = mqttClient?.isConnected == true
 
-    fun updateCircles(circles: Set<String>, primary: String?) {
+    fun updateCircles(
+        circles: Set<String>,
+        primary: String?,
+        connectIfActive: Boolean = shouldMaintainConnection
+    ) {
         val changed = circles != activeCircles || primary != primaryCircle
         activeCircles = circles
         primaryCircle = primary ?: circles.firstOrNull()
         topicHashToCircle = circles.associateBy { CircleCrypto.topicHash(it) }
 
         if (circles.isEmpty()) {
-            scope.launch { disconnectInternal() }
+            scope.launch { disconnectCleanly(publishOffline = false) }
             return
         }
 
+        if (!connectIfActive) {
+            return
+        }
+
+        shouldMaintainConnection = true
         if (changed) {
             scope.launch {
                 if (isConnected()) {
                     // Re-connect cleanly so LWT covers the primary circle and subscriptions match
-                    disconnectInternal()
+                    disconnectLockedOnly()
                 }
-                connectInternal()
+                connectInternal(notifyOnReady = true, allowAutoReconnect = true)
             }
         } else if (!isConnected()) {
             ensureConnected()
@@ -94,27 +102,113 @@ class RealtimeSyncManager(
     }
 
     fun ensureConnected() {
-        if (activeCircles.isEmpty() || isConnected()) return
+        if (activeCircles.isEmpty()) return
+        shouldMaintainConnection = true
+        if (isConnected()) return
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
-            connectInternal()
+            connectInternal(notifyOnReady = true, allowAutoReconnect = true)
         }
     }
 
-    private suspend fun connectInternal() = connectionMutex.withLock {
+    suspend fun connectAndPublishBlocking(
+        userName: String,
+        member: FamilyMember,
+        isOnlinePresence: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (activeCircles.isEmpty()) return@withContext false
+
+        if (!isConnected()) {
+            val connected = connectInternal(
+                notifyOnReady = false,
+                allowAutoReconnect = shouldMaintainConnection
+            )
+            if (!connected) return@withContext false
+        }
+
+        publishLocation(
+            userName = userName,
+            latitude = member.latitude,
+            longitude = member.longitude,
+            accuracy = member.accuracy,
+            speedKmh = member.speedKmh,
+            bearing = member.bearing,
+            batteryLevel = member.batteryLevel,
+            isCharging = member.isCharging,
+            activityType = member.activityType,
+            timestamp = member.lastUpdated,
+            isOnlinePresence = isOnlinePresence
+        )
+    }
+
+    suspend fun disconnectCleanly(publishOffline: Boolean = true) = withContext(Dispatchers.IO) {
+        shouldMaintainConnection = false
+        reconnectJob?.cancel()
+        reconnectJob = null
+
+        connectionMutex.withLock {
+            try {
+                val client = mqttClient
+                if (client != null) {
+                    if (publishOffline && client.isConnected && activeCircles.isNotEmpty()) {
+                        publishPresenceWithClient(client, isOnline = false, targetCircles = activeCircles)
+                    }
+                    if (client.isConnected) {
+                        runCatching { client.disconnect(2_000L) }
+                    }
+                    runCatching { client.close() }
+                }
+            } catch (e: Exception) {
+                e.printStackTrace()
+            } finally {
+                mqttClient = null
+                _connectionState.value = SyncConnectionState.OFFLINE
+            }
+        }
+    }
+
+    private suspend fun disconnectLockedOnly() = connectionMutex.withLock {
+        try {
+            mqttClient?.let { client ->
+                if (client.isConnected) {
+                    runCatching { client.disconnect(2_000L) }
+                }
+                runCatching { client.close() }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        } finally {
+            mqttClient = null
+            _connectionState.value = SyncConnectionState.OFFLINE
+        }
+    }
+
+    private suspend fun connectInternal(
+        notifyOnReady: Boolean,
+        allowAutoReconnect: Boolean
+    ): Boolean = connectionMutex.withLock {
         if (activeCircles.isEmpty()) {
             _connectionState.value = SyncConnectionState.OFFLINE
-            return
+            return false
         }
         if (mqttClient?.isConnected == true) {
             _connectionState.value = SyncConnectionState.CONNECTED
-            return
+            return true
+        }
+        if (allowAutoReconnect && !shouldMaintainConnection) {
+            _connectionState.value = SyncConnectionState.OFFLINE
+            return false
         }
 
         _connectionState.value = SyncConnectionState.CONNECTING
         val clientId = "fs_${userId.replace("-", "").take(18)}"
 
         for (endpoint in brokerEndpoints) {
+            if (allowAutoReconnect && !shouldMaintainConnection) {
+                _connectionState.value = SyncConnectionState.OFFLINE
+                return false
+            }
+
             try {
                 runCatching { mqttClient?.close() }
                 val client = MqttClient(endpoint, clientId, MemoryPersistence())
@@ -123,7 +217,7 @@ class RealtimeSyncManager(
                 client.setCallback(object : MqttCallbackExtended {
                     override fun connectComplete(reconnect: Boolean, serverURI: String?) {
                         _connectionState.value = SyncConnectionState.CONNECTED
-                        if (reconnect) {
+                        if (reconnect && shouldMaintainConnection) {
                             scope.launch {
                                 subscribeToCircles(client)
                                 onConnectedReady()
@@ -133,7 +227,9 @@ class RealtimeSyncManager(
 
                     override fun connectionLost(cause: Throwable?) {
                         _connectionState.value = SyncConnectionState.OFFLINE
-                        scheduleDelayedReconnect()
+                        if (shouldMaintainConnection) {
+                            scheduleDelayedReconnect()
+                        }
                     }
 
                     override fun messageArrived(topic: String?, message: MqttMessage?) {
@@ -146,7 +242,7 @@ class RealtimeSyncManager(
 
                 val options = MqttConnectOptions().apply {
                     isCleanSession = true
-                    isAutomaticReconnect = true
+                    isAutomaticReconnect = allowAutoReconnect
                     connectionTimeout = 8
                     keepAliveInterval = 25
 
@@ -169,24 +265,29 @@ class RealtimeSyncManager(
                 mqttClient = client
                 _connectionState.value = SyncConnectionState.CONNECTED
                 subscribeToCircles(client)
-                onConnectedReady()
-                return
+                if (notifyOnReady) {
+                    onConnectedReady()
+                }
+                return true
             } catch (e: Exception) {
                 e.printStackTrace()
             }
         }
 
         _connectionState.value = SyncConnectionState.OFFLINE
-        scheduleDelayedReconnect()
+        if (allowAutoReconnect && shouldMaintainConnection) {
+            scheduleDelayedReconnect()
+        }
+        return false
     }
 
     private fun scheduleDelayedReconnect() {
-        if (activeCircles.isEmpty()) return
+        if (!shouldMaintainConnection || activeCircles.isEmpty()) return
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
             delay(5_000L)
-            if (isActive && !isConnected() && activeCircles.isNotEmpty()) {
-                connectInternal()
+            if (isActive && shouldMaintainConnection && !isConnected() && activeCircles.isNotEmpty()) {
+                connectInternal(notifyOnReady = true, allowAutoReconnect = true)
             }
         }
     }
@@ -198,8 +299,6 @@ class RealtimeSyncManager(
                 val hash = CircleCrypto.topicHash(circleCode)
                 client.subscribe("familysafety/v1/$hash/m/+", 1)
                 client.subscribe("familysafety/v1/$hash/p/+", 1)
-                client.subscribe("familysafety/v1/$hash/h/+", 1)
-                client.subscribe("familysafety/v1/$hash/sos/+", 1)
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -260,44 +359,6 @@ class RealtimeSyncManager(
                         ts
                     )
                 }
-                "h" -> {
-                    val obj = JSONObject(decryptedJson)
-                    val arr = obj.optJSONArray("points") ?: return
-                    val points = mutableListOf<LocationPoint>()
-                    for (i in 0 until arr.length()) {
-                        val item = arr.getJSONObject(i)
-                        val act = runCatching {
-                            ActivityType.valueOf(item.optString("act", ActivityType.STILL.name))
-                        }.getOrDefault(ActivityType.STILL)
-                        points.add(
-                            LocationPoint(
-                                latitude = item.getDouble("lat"),
-                                longitude = item.getDouble("lng"),
-                                accuracy = item.optDouble("acc", 10.0).toFloat(),
-                                speed = item.optDouble("spd", 0.0).toFloat(),
-                                bearing = item.optDouble("brg", 0.0).toFloat(),
-                                timestamp = item.optLong("ts", System.currentTimeMillis()),
-                                activityType = act
-                            )
-                        )
-                    }
-                    if (points.isNotEmpty()) {
-                        onMemberHistoryBatchReceived(senderId, points)
-                    }
-                }
-                "sos" -> {
-                    val obj = JSONObject(decryptedJson)
-                    val alert = SosAlert(
-                        senderId = obj.optString("userId", senderId),
-                        senderName = obj.optString("name", "Family Member"),
-                        latitude = obj.getDouble("lat"),
-                        longitude = obj.getDouble("lng"),
-                        batteryLevel = obj.optInt("bat", 100),
-                        timestamp = obj.optLong("ts", System.currentTimeMillis()),
-                        circleCode = circleCode
-                    )
-                    onSosReceived(alert)
-                }
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -314,11 +375,14 @@ class RealtimeSyncManager(
         batteryLevel: Int,
         isCharging: Boolean,
         activityType: ActivityType,
-        timestamp: Long
+        timestamp: Long,
+        isOnlinePresence: Boolean = true
     ): Boolean {
         val client = mqttClient
         if (client == null || !client.isConnected) {
-            ensureConnected()
+            if (shouldMaintainConnection) {
+                ensureConnected()
+            }
             return false
         }
         if (activeCircles.isEmpty()) return false
@@ -335,12 +399,12 @@ class RealtimeSyncManager(
             put("chg", isCharging)
             put("act", activityType.name)
             put("ts", timestamp)
-            put("online", true)
+            put("online", isOnlinePresence)
         }.toString()
 
         val presenceJson = JSONObject().apply {
             put("userId", userId)
-            put("online", true)
+            put("online", isOnlinePresence)
             put("ts", timestamp)
         }.toString()
 
@@ -375,7 +439,14 @@ class RealtimeSyncManager(
     fun publishPresence(isOnline: Boolean, targetCircles: Set<String> = activeCircles): Boolean {
         val client = mqttClient
         if (client == null || !client.isConnected) return false
+        return publishPresenceWithClient(client, isOnline, targetCircles)
+    }
 
+    private fun publishPresenceWithClient(
+        client: MqttClient,
+        isOnline: Boolean,
+        targetCircles: Set<String>
+    ): Boolean {
         val presenceJson = JSONObject().apply {
             put("userId", userId)
             put("online", isOnline)
@@ -401,116 +472,21 @@ class RealtimeSyncManager(
         return anySucceeded
     }
 
-    fun publishOfflineBatch(points: List<OfflineLocationEntity>): Boolean {
-        val client = mqttClient
-        if (client == null || !client.isConnected || points.isEmpty()) return false
-
-        val arr = JSONArray()
-        for (p in points) {
-            arr.put(JSONObject().apply {
-                put("lat", p.latitude)
-                put("lng", p.longitude)
-                put("acc", p.accuracy.toDouble())
-                put("spd", p.speed.toDouble())
-                put("brg", p.bearing.toDouble())
-                put("act", p.activityType)
-                put("ts", p.timestamp)
-            })
-        }
-        val batchJson = JSONObject().apply {
-            put("userId", userId)
-            put("points", arr)
-        }.toString()
-
-        var allSucceeded = true
-        for (circleCode in activeCircles) {
-            try {
-                val hash = CircleCrypto.topicHash(circleCode)
-                val payload = CircleCrypto.encrypt(circleCode, batchJson)
-                    .toByteArray(StandardCharsets.UTF_8)
-                val msg = MqttMessage(payload).apply {
-                    qos = 1
-                    isRetained = false
-                }
-                client.publish("familysafety/v1/$hash/h/$userId", msg)
-            } catch (e: Exception) {
-                e.printStackTrace()
-                allSucceeded = false
-            }
-        }
-        return allSucceeded
-    }
-
-    fun publishSosAlert(
-        userName: String,
-        latitude: Double,
-        longitude: Double,
-        batteryLevel: Int
-    ): Boolean {
-        val client = mqttClient
-        if (client == null || !client.isConnected || activeCircles.isEmpty()) return false
-
-        val sosJson = JSONObject().apply {
-            put("userId", userId)
-            put("name", userName)
-            put("lat", latitude)
-            put("lng", longitude)
-            put("bat", batteryLevel)
-            put("ts", System.currentTimeMillis())
-        }.toString()
-
-        var anySucceeded = false
-        for (circleCode in activeCircles) {
-            try {
-                val hash = CircleCrypto.topicHash(circleCode)
-                val payload = CircleCrypto.encrypt(circleCode, sosJson)
-                    .toByteArray(StandardCharsets.UTF_8)
-                val msg = MqttMessage(payload).apply {
-                    qos = 1
-                    isRetained = false
-                }
-                client.publish("familysafety/v1/$hash/sos/$userId", msg)
-                anySucceeded = true
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-        return anySucceeded
-    }
-
     fun clearRetainedForCircle(circleCode: String) {
         val client = mqttClient ?: return
         if (!client.isConnected) return
-        scope.launch {
-            try {
-                val hash = CircleCrypto.topicHash(circleCode)
-                client.publish("familysafety/v1/$hash/m/$userId", MqttMessage(ByteArray(0)).apply {
-                    qos = 1
-                    isRetained = true
-                })
-                client.publish("familysafety/v1/$hash/p/$userId", MqttMessage(ByteArray(0)).apply {
-                    qos = 1
-                    isRetained = true
-                })
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-    }
-
-    private suspend fun disconnectInternal() = connectionMutex.withLock {
         try {
-            mqttClient?.let { client ->
-                if (client.isConnected) {
-                    client.disconnect(2000L)
-                }
-                client.close()
-            }
+            val hash = CircleCrypto.topicHash(circleCode)
+            client.publish("familysafety/v1/$hash/m/$userId", MqttMessage(ByteArray(0)).apply {
+                qos = 1
+                isRetained = true
+            })
+            client.publish("familysafety/v1/$hash/p/$userId", MqttMessage(ByteArray(0)).apply {
+                qos = 1
+                isRetained = true
+            })
         } catch (e: Exception) {
             e.printStackTrace()
-        } finally {
-            mqttClient = null
-            _connectionState.value = SyncConnectionState.OFFLINE
         }
     }
 }

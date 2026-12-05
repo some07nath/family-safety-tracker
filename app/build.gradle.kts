@@ -12,8 +12,8 @@ android {
         applicationId = "com.familysafety.tracker"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.1.0"
+        versionCode = 4
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -80,11 +80,8 @@ dependencies {
     implementation(libs.androidx.compose.material.icons)
     debugImplementation(libs.androidx.compose.ui.tooling)
 
-    // Google Play Services Location (Fused Location & Activity Recognition)
+    // Google Play Services Location (Fused Location)
     implementation(libs.play.services.location)
-
-    // OpenStreetMap (OSMDroid - 100% Free, No API Key, Built-in Offline Tile Caching)
-    implementation(libs.osmdroid.android)
 
     // Real-Time Multi-User Sync (MQTT over TLS/WSS)
     implementation(libs.paho.mqttv3)

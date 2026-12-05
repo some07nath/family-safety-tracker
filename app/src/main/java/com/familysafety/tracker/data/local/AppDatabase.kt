@@ -8,10 +8,9 @@ import androidx.room.RoomDatabase
 @Database(
     entities = [
         OfflineLocationEntity::class,
-        ConnectedMemberEntity::class,
-        MemberHistoryEntity::class
+        ConnectedMemberEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {

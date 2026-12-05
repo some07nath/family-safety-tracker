@@ -4,11 +4,9 @@
 -keep class * extends androidx.room.RoomDatabase
 -dontwarn androidx.room.paging.**
 
-# Keep Google Play Services Location and OSMDroid
+# Keep Google Play Services Location
 -keep class com.google.android.gms.location.** { *; }
 -keep interface com.google.android.gms.location.** { *; }
--keep class org.osmdroid.** { *; }
--dontwarn org.osmdroid.**
 
 # Keep Paho MQTT Client
 -keep class org.eclipse.paho.client.mqttv3.** { *; }

@@ -26,7 +26,7 @@ interface LocationDao {
     @Query("SELECT COUNT(*) FROM offline_location_points WHERE isSynced = 0")
     fun getUnsyncedCountFlow(): Flow<Int>
 
-    // --- Connected Family Members (Last Known Online Locations Preserved Offline) ---
+    // --- Connected Family Members (Last Known Locations Preserved Offline) ---
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertConnectedMember(member: ConnectedMemberEntity)
@@ -45,15 +45,4 @@ interface LocationDao {
 
     @Query("DELETE FROM connected_members")
     suspend fun deleteAllConnectedMembers()
-
-    // --- Route History for Timeline Playback ---
-
-    @Insert(onConflict = OnConflictStrategy.IGNORE)
-    suspend fun insertHistoryPoint(point: MemberHistoryEntity): Long
-
-    @Query("SELECT * FROM member_history_points WHERE memberId = :memberId AND timestamp BETWEEN :startTime AND :endTime ORDER BY timestamp ASC")
-    suspend fun getHistoryForMember(memberId: String, startTime: Long, endTime: Long): List<MemberHistoryEntity>
-
-    @Query("SELECT * FROM member_history_points WHERE memberId = :memberId ORDER BY timestamp DESC LIMIT 1")
-    suspend fun getLatestHistoryPoint(memberId: String): MemberHistoryEntity?
 }

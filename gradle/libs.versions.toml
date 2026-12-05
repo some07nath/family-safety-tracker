@@ -9,7 +9,6 @@ composeBom = "2024.06.00"
 composeCompiler = "1.5.14"
 navigationCompose = "2.7.7"
 playServicesLocation = "21.2.0"
-osmdroid = "6.1.18"
 room = "2.6.1"
 workManager = "2.9.0"
 coroutines = "1.8.1"
@@ -34,11 +33,8 @@ androidx-compose-material3 = { group = "androidx.compose.material3", name = "mat
 androidx-compose-material-icons = { group = "androidx.compose.material", name = "material-icons-extended", version.ref = "materialIconsExtended" }
 androidx-compose-ui-tooling = { group = "androidx.compose.ui", name = "ui-tooling" }
 
-# Location Services (Fused Location & Activity Recognition)
+# Location Services (Fused Location)
 play-services-location = { group = "com.google.android.gms", name = "play-services-location", version.ref = "playServicesLocation" }
-
-# OpenStreetMap (OSMDroid - 100% Free, No API Key, Built-in Offline Tile Caching)
-osmdroid-android = { group = "org.osmdroid", name = "osmdroid-android", version.ref = "osmdroid" }
 
 # Real-Time Multi-User Sync (Pure Java MQTT v3 over TLS/WSS)
 paho-mqttv3 = { group = "org.eclipse.paho", name = "org.eclipse.paho.client.mqttv3", version.ref = "pahoMqtt" }
