@@ -101,7 +101,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        FamilySafetyApp.instance.repository.checkLocationReadiness()
+        val repository = FamilySafetyApp.instance.repository
+        repository.checkLocationReadiness()
+        repository.refreshScheduleStatus()
     }
 
     override fun onStop() {

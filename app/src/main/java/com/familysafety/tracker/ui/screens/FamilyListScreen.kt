@@ -111,6 +111,7 @@ fun FamilyListScreen(
     val isGpsEnabled by repository.isGpsEnabled.collectAsState()
     val isSyncingNow by repository.isSyncingNow.collectAsState()
     val lastSyncedTime by repository.lastSyncedTime.collectAsState()
+    val nextCheckInTime by repository.nextCheckInTime.collectAsState()
     val syncState by repository.syncConnectionState.collectAsState()
 
     val remoteMembers = familyMembers.filter { !it.isCurrentUser }
@@ -570,6 +571,15 @@ fun FamilyListScreen(
                         color = PrimaryBlue,
                         fontWeight = FontWeight.Medium
                     )
+
+                    if (isSharingEnabled && nextCheckInTime > 0L) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Next auto check-in: ${TimeFormatUtils.formatClockTime(nextCheckInTime)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                        )
+                    }
                 }
             }
         }

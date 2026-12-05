@@ -29,6 +29,7 @@ import com.familysafety.tracker.data.local.ConnectedMemberEntity
 import com.familysafety.tracker.data.local.OfflineLocationEntity
 import com.familysafety.tracker.data.model.ActivityType
 import com.familysafety.tracker.data.model.FamilyMember
+import com.familysafety.tracker.sync.CheckInAlarmScheduler
 import com.familysafety.tracker.sync.LocationSyncWorker
 import com.familysafety.tracker.sync.PeriodicLocationWorker
 import com.familysafety.tracker.sync.RealtimeSyncManager
@@ -110,6 +111,12 @@ class LocationRepository(private val context: Context) {
 
     private val _lastSyncedTime = MutableStateFlow(0L)
     val lastSyncedTime: StateFlow<Long> = _lastSyncedTime.asStateFlow()
+
+    private val _nextCheckInTime = MutableStateFlow(0L)
+    val nextCheckInTime: StateFlow<Long> = _nextCheckInTime.asStateFlow()
+
+    private val _canScheduleExactAlarms = MutableStateFlow(true)
+    val canScheduleExactAlarms: StateFlow<Boolean> = _canScheduleExactAlarms.asStateFlow()
 
     private val presenceMap = ConcurrentHashMap<String, Boolean>()
     private val remoteMembersMap = ConcurrentHashMap<String, FamilyMember>()
@@ -244,6 +251,22 @@ class LocationRepository(private val context: Context) {
             ExistingPeriodicWorkPolicy.KEEP,
             periodicWork
         )
+
+        if (_isSharingEnabled.value) {
+            CheckInAlarmScheduler.scheduleNext15MinAlarm(context, forceReschedule = false)
+        } else {
+            CheckInAlarmScheduler.cancelAlarm(context)
+        }
+        refreshScheduleStatus()
+    }
+
+    fun refreshScheduleStatus() {
+        _canScheduleExactAlarms.value = CheckInAlarmScheduler.canScheduleExactAlarms(context)
+        _nextCheckInTime.value = if (_isSharingEnabled.value) {
+            CheckInAlarmScheduler.getNextAlarmTime(context)
+        } else {
+            0L
+        }
     }
 
     fun onAppForegrounded() {
@@ -534,10 +557,10 @@ class LocationRepository(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun fetchBestLocationBlocking(): Location? {
+    private suspend fun fetchBestLocationBlocking(gpsTimeoutMs: Long = 10_000L): Location? {
         val fusedClient = LocationServices.getFusedLocationProviderClient(context)
 
-        val fresh = withTimeoutOrNull(10_000L) {
+        val fresh = withTimeoutOrNull(gpsTimeoutMs) {
             val cts = CancellationTokenSource()
             try {
                 fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token).await()
@@ -719,12 +742,23 @@ class LocationRepository(private val context: Context) {
         }
     }
 
-    suspend fun performPeriodicCheckIn(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun performPeriodicCheckIn(isAlarmTriggered: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         syncMutex.withLock {
             val (granted, _) = checkLocationReadiness()
             if (!granted || !_isSharingEnabled.value) return@withContext false
 
-            val loc = fetchBestLocationBlocking()
+            val now = System.currentTimeMillis()
+            val lastAttempt = prefs.getLong("last_checkin_attempt", 0L)
+            if (!isAlarmTriggered && (now - lastAttempt) < 8L * 60L * 1000L) {
+                if (locationDao.getUnsyncedLocations().isEmpty()) {
+                    return@withContext true
+                }
+            }
+            prefs.edit().putLong("last_checkin_attempt", now).apply()
+
+            val loc = fetchBestLocationBlocking(
+                gpsTimeoutMs = if (isAlarmTriggered) 7_000L else 10_000L
+            )
             if (loc == null) {
                 if (isOnline()) {
                     return@withContext syncPendingLocationsInternal() > 0
@@ -765,7 +799,7 @@ class LocationRepository(private val context: Context) {
                 }
 
                 if (!isForeground) {
-                    realtimeSync.disconnectCleanly(publishOffline = true)
+                    realtimeSync.disconnectCleanly(publishOffline = false)
                 }
 
                 published
@@ -824,6 +858,12 @@ class LocationRepository(private val context: Context) {
     fun setSharingEnabled(enabled: Boolean) {
         _isSharingEnabled.value = enabled
         prefs.edit().putBoolean("sharing_enabled", enabled).apply()
+        if (enabled) {
+            CheckInAlarmScheduler.scheduleNext15MinAlarm(context, forceReschedule = true)
+        } else {
+            CheckInAlarmScheduler.cancelAlarm(context)
+        }
+        refreshScheduleStatus()
         repoScope.launch {
             if (enabled) {
                 val me = currentUserMember

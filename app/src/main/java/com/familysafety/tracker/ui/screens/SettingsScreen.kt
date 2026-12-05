@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Alarm
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.MyLocation
 import androidx.compose.material.icons.filled.Refresh
@@ -83,6 +84,8 @@ fun SettingsScreen(
     val hasBackgroundLocationPermission by repository.hasBackgroundLocationPermission.collectAsState()
     val isSyncingNow by repository.isSyncingNow.collectAsState()
     val lastSyncedTime by repository.lastSyncedTime.collectAsState()
+    val nextCheckInTime by repository.nextCheckInTime.collectAsState()
+    val canScheduleExactAlarms by repository.canScheduleExactAlarms.collectAsState()
 
     val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
     var isBatteryUnrestricted by remember {
@@ -94,6 +97,7 @@ fun SettingsScreen(
             if (event == Lifecycle.Event.ON_RESUME) {
                 isBatteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
                 repository.checkLocationReadiness()
+                repository.refreshScheduleStatus()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -168,6 +172,15 @@ fun SettingsScreen(
                         color = PrimaryBlue,
                         fontWeight = FontWeight.Medium
                     )
+
+                    if (isSharingEnabled && nextCheckInTime > 0L) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Next auto check-in: ${TimeFormatUtils.formatClockTime(nextCheckInTime)}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(12.dp))
 
@@ -272,6 +285,53 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                     )
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        OutlinedButton(
+                            onClick = {
+                                if (canScheduleExactAlarms) {
+                                    Toast.makeText(
+                                        context,
+                                        "Exact 15-minute Doze alarm is already allowed.",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } else {
+                                    val alarmIntent = Intent(
+                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    runCatching {
+                                        context.startActivity(alarmIntent)
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "Unable to open Alarms & reminders settings",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.Alarm, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                if (canScheduleExactAlarms) {
+                                    "Exact 15-Min Alarm (Active)"
+                                } else {
+                                    "Allow Exact 15-Min Alarm (Deep Doze)"
+                                }
+                            )
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Ensures 15-minute check-ins wake on time even when the screen is off in Deep Doze.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        )
+                    }
                 }
             }
         }

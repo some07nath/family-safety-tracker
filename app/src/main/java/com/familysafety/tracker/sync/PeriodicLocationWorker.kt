@@ -13,7 +13,11 @@ class PeriodicLocationWorker(
     override suspend fun doWork(): Result {
         val repository = FamilySafetyApp.instance.repository
         return try {
-            repository.performPeriodicCheckIn()
+            if (repository.isSharingEnabled.value) {
+                CheckInAlarmScheduler.scheduleNext15MinAlarm(applicationContext, forceReschedule = false)
+                repository.refreshScheduleStatus()
+            }
+            repository.performPeriodicCheckIn(isAlarmTriggered = false)
             Result.success()
         } catch (e: Exception) {
             e.printStackTrace()
