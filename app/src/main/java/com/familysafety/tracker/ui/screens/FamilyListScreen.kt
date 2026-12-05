@@ -511,7 +511,7 @@ fun FamilyListScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Visible to connected family members",
+                                text = "Account ID: ${repository.userId.take(6).uppercase()} • Visible to family",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
                             )

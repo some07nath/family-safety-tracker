@@ -14,6 +14,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.BatteryManager
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import androidx.work.BackoffPolicy
 import androidx.work.Constraints
@@ -128,6 +129,28 @@ class LocationRepository(private val context: Context) {
     val syncConnectionState: StateFlow<SyncConnectionState>
 
     init {
+        val currentAndroidId = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        }.getOrNull().orEmpty()
+        val boundAndroidId = prefs.getString("bound_android_id", null)
+        val identityVersion = prefs.getInt("identity_version", 0)
+        val needsFreshDeviceIdentity = identityVersion < 2 ||
+            (currentAndroidId.isNotEmpty() && boundAndroidId != null && boundAndroidId != currentAndroidId)
+
+        if (needsFreshDeviceIdentity) {
+            val freshUserId = UUID.randomUUID().toString()
+            val freshPrimary = CircleCrypto.generateCircleCode()
+            prefs.edit()
+                .putString("user_id", freshUserId)
+                .putString("primary_circle_code", freshPrimary)
+                .putStringSet("connected_circles", setOf(freshPrimary))
+                .putString("bound_android_id", currentAndroidId)
+                .putInt("identity_version", 2)
+                .apply()
+        } else if (boundAndroidId == null && currentAndroidId.isNotEmpty()) {
+            prefs.edit().putString("bound_android_id", currentAndroidId).apply()
+        }
+
         val storedId = prefs.getString("user_id", null)
         _userId = if (!storedId.isNullOrBlank()) {
             storedId
@@ -204,6 +227,9 @@ class LocationRepository(private val context: Context) {
         )
 
         repoScope.launch {
+            if (needsFreshDeviceIdentity) {
+                locationDao.deleteAllConnectedMembers()
+            }
             loadCachedMembersFromDb()
         }
     }
