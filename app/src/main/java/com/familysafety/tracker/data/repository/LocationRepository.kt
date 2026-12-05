@@ -124,7 +124,7 @@ class LocationRepository(private val context: Context) {
 
     private var foregroundLoopJob: Job? = null
 
-    private val realtimeSync: RealtimeSyncManager
+    private lateinit var realtimeSync: RealtimeSyncManager
     val syncConnectionState: StateFlow<SyncConnectionState>
 
     init {
