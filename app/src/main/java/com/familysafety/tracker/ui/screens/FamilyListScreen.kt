@@ -6,7 +6,9 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -14,6 +16,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,17 +24,23 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Alarm
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Directions
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.LocationOff
 import androidx.compose.material.icons.filled.MyLocation
@@ -39,6 +48,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +67,8 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -67,7 +79,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -75,10 +89,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import com.familysafety.tracker.data.model.FamilyMember
+import com.familysafety.tracker.data.model.LocationLogEntry
 import com.familysafety.tracker.data.repository.JoinCircleResult
 import com.familysafety.tracker.data.repository.LocationRepository
 import com.familysafety.tracker.sync.SyncConnectionState
 import com.familysafety.tracker.ui.components.MemberStatusCard
+import com.familysafety.tracker.ui.components.openGoogleMapsRoute
 import com.familysafety.tracker.ui.theme.AccentRed
 import com.familysafety.tracker.ui.theme.BatteryGreen
 import com.familysafety.tracker.ui.theme.BatteryOrange
@@ -90,6 +109,7 @@ import com.familysafety.tracker.util.TimeFormatUtils
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 @Composable
 fun FamilyListScreen(
@@ -98,9 +118,11 @@ fun FamilyListScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val coroutineScope = rememberCoroutineScope()
 
     val familyMembers by repository.familyMembers.collectAsState()
+    val memberLogCounts by repository.memberLogCounts.collectAsState()
     val unsyncedCount by repository.unsyncedCountFlow.collectAsState(initial = 0)
     val myCircleCode by repository.myCircleCode.collectAsState()
     val userName by repository.userName.collectAsState()
@@ -112,7 +134,27 @@ fun FamilyListScreen(
     val isSyncingNow by repository.isSyncingNow.collectAsState()
     val lastSyncedTime by repository.lastSyncedTime.collectAsState()
     val nextCheckInTime by repository.nextCheckInTime.collectAsState()
+    val canScheduleExactAlarms by repository.canScheduleExactAlarms.collectAsState()
     val syncState by repository.syncConnectionState.collectAsState()
+
+    val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+    var isBatteryUnrestricted by remember {
+        mutableStateOf(powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isBatteryUnrestricted = powerManager?.isIgnoringBatteryOptimizations(context.packageName) == true
+                repository.checkLocationReadiness()
+                repository.refreshScheduleStatus()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     val remoteMembers = familyMembers.filter { !it.isCurrentUser }
 
@@ -120,6 +162,7 @@ fun FamilyListScreen(
     var showEnterCodeDialog by remember { mutableStateOf(false) }
     var showEditNameDialog by remember { mutableStateOf(false) }
     var showResetConfirmDialog by remember { mutableStateOf(false) }
+    var selectedMemberForLogs by remember { mutableStateOf<FamilyMember?>(null) }
 
     var manualCodeInput by remember { mutableStateOf("") }
     var editNameInput by remember(userName) { mutableStateOf(userName) }
@@ -313,7 +356,7 @@ fun FamilyListScreen(
             }
         }
 
-        // 2. Readiness Banner (ONLY if location permission, GPS, or background permission missing)
+        // 2. Readiness Banner (location permission or GPS missing)
         if (!hasLocationPermission) {
             item {
                 Card(
@@ -394,45 +437,99 @@ fun FamilyListScreen(
                     }
                 }
             }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasBackgroundLocationPermission) {
+        }
+
+        // 2b. Background 15-Min Setup Card (hidden once all required background settings are enabled)
+        val needsBgLocation = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !hasBackgroundLocationPermission
+        val needsBatteryUnrestricted = !isBatteryUnrestricted
+        val needsExactAlarm = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !canScheduleExactAlarms
+        if (hasLocationPermission && (needsBgLocation || needsBatteryUnrestricted || needsExactAlarm)) {
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
                     colors = CardDefaults.cardColors(containerColor = PrimaryBlue.copy(alpha = 0.09f))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
-                                imageVector = Icons.Default.MyLocation,
+                                imageVector = Icons.Default.Tune,
                                 contentDescription = null,
                                 tint = PrimaryBlue,
                                 modifier = Modifier.size(18.dp)
                             )
                             Spacer(modifier = Modifier.width(8.dp))
                             Text(
-                                text = "15-min background check-in works reliably when location is set to \"Allow all the time\".",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f)
+                                text = "Background 15-Min Setup",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = PrimaryBlue
                             )
                         }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = {
-                                bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-                            },
-                            shape = RoundedCornerShape(10.dp),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                        ) {
-                            Text("Allow all the time", style = MaterialTheme.typography.labelSmall)
+
+                        if (needsBgLocation) {
+                            BackgroundSetupItemRow(
+                                icon = Icons.Default.MyLocation,
+                                title = "Background Location",
+                                subtitle = "Set location access to \"Allow all the time\"",
+                                buttonLabel = "Allow all the time",
+                                onClick = {
+                                    bgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+                                }
+                            )
+                        }
+
+                        if (needsBatteryUnrestricted) {
+                            BackgroundSetupItemRow(
+                                icon = Icons.Default.BatteryChargingFull,
+                                title = "Battery Unrestricted",
+                                subtitle = "Prevent Doze / OEM battery saver from pausing check-ins",
+                                buttonLabel = "Set Unrestricted",
+                                onClick = {
+                                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    runCatching {
+                                        context.startActivity(intent)
+                                    }.onFailure {
+                                        val appDetailsIntent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                        runCatching {
+                                            context.startActivity(appDetailsIntent)
+                                        }.onFailure {
+                                            Toast.makeText(context, "Unable to open battery settings", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        if (needsExactAlarm) {
+                            BackgroundSetupItemRow(
+                                icon = Icons.Default.Alarm,
+                                title = "Exact 15-Min Alarm",
+                                subtitle = "Allow Alarms & reminders so Deep Doze wakes on time",
+                                buttonLabel = "Allow Alarm",
+                                onClick = {
+                                    val alarmIntent = Intent(
+                                        Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM,
+                                        Uri.parse("package:${context.packageName}")
+                                    )
+                                    runCatching {
+                                        context.startActivity(alarmIntent)
+                                    }.onFailure {
+                                        Toast.makeText(
+                                            context,
+                                            "Unable to open Alarms & reminders settings",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            )
                         }
                     }
                 }
@@ -734,6 +831,8 @@ fun FamilyListScreen(
         items(familyMembers, key = { it.id }) { member ->
             MemberStatusCard(
                 member = member,
+                logCount = memberLogCounts[member.id] ?: 0,
+                onViewLogs = { selectedMemberForLogs = member },
                 onDelete = if (!member.isCurrentUser) {
                     { repository.removeConnectedMember(member.id) }
                 } else null
@@ -928,4 +1027,242 @@ fun FamilyListScreen(
             }
         )
     }
+
+    // Dialog 5: 24-Hour Check-In Log for Selected Member
+    selectedMemberForLogs?.let { member ->
+        Member24hLogDialog(
+            member = member,
+            repository = repository,
+            onDismiss = { selectedMemberForLogs = null }
+        )
+    }
+}
+
+@Composable
+private fun BackgroundSetupItemRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    buttonLabel: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = PrimaryBlue,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Column {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = onClick,
+            shape = RoundedCornerShape(10.dp),
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        ) {
+            Text(
+                text = buttonLabel,
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun Member24hLogDialog(
+    member: FamilyMember,
+    repository: LocationRepository,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var logs by remember(member.id) { mutableStateOf<List<LocationLogEntry>>(emptyList()) }
+    var isLoading by remember(member.id) { mutableStateOf(true) }
+
+    LaunchedEffect(member.id) {
+        isLoading = true
+        logs = repository.getLogsForMember24h(member.id).sortedByDescending { it.timestamp }
+        isLoading = false
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Column {
+                Text(
+                    text = "${member.name} • 24h Log",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                if (!isLoading) {
+                    Text(
+                        text = "${logs.size} check-in(s) in last 24 hours",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f)
+                    )
+                }
+            }
+        },
+        text = {
+            when {
+                isLoading -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = PrimaryBlue)
+                    }
+                }
+                logs.isEmpty() -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 20.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.History,
+                            contentDescription = null,
+                            tint = ChipStill,
+                            modifier = Modifier.size(32.dp)
+                        )
+                        Text(
+                            text = "No 24-hour check-in logs yet",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            textAlign = TextAlign.Center
+                        )
+                        Text(
+                            text = "Locations recorded online or offline over the last 24 hours will appear here once synced.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        itemsIndexed(
+                            items = logs,
+                            key = { index, entry -> "${entry.timestamp}_$index" }
+                        ) { _, entry ->
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "${TimeFormatUtils.formatDateTime(entry.timestamp)} (${TimeFormatUtils.formatRelativeTime(entry.timestamp)})",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        Text(
+                                            text = String.format(
+                                                Locale.US,
+                                                "%.5f, %.5f",
+                                                entry.latitude,
+                                                entry.longitude
+                                            ),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = PrimaryBlue,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        val chargingLabel = if (entry.isCharging) " • Charging" else ""
+                                        Text(
+                                            text = "Battery ${entry.batteryLevel}%$chargingLabel • ${entry.activityType.displayName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.width(8.dp))
+
+                                    Button(
+                                        onClick = {
+                                            openGoogleMapsRoute(
+                                                context = context,
+                                                latitude = entry.latitude,
+                                                longitude = entry.longitude,
+                                                memberName = member.name
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(10.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Directions,
+                                            contentDescription = "Route",
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Route",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = onDismiss,
+                colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue)
+            ) {
+                Text("Close")
+            }
+        }
+    )
 }

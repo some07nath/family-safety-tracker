@@ -18,3 +18,13 @@ data class FamilyMember(
     val circleCode: String = "",
     val receivedAt: Long = System.currentTimeMillis()
 )
+
+data class LocationLogEntry(
+    val latitude: Double,
+    val longitude: Double,
+    val accuracy: Float,
+    val batteryLevel: Int,
+    val isCharging: Boolean,
+    val activityType: ActivityType,
+    val timestamp: Long
+)

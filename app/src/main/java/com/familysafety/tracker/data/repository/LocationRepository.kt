@@ -26,15 +26,19 @@ import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import com.familysafety.tracker.data.local.AppDatabase
 import com.familysafety.tracker.data.local.ConnectedMemberEntity
+import com.familysafety.tracker.data.local.MemberLogEntity
 import com.familysafety.tracker.data.local.OfflineLocationEntity
 import com.familysafety.tracker.data.model.ActivityType
 import com.familysafety.tracker.data.model.FamilyMember
+import com.familysafety.tracker.data.model.LocationLogEntry
+import com.familysafety.tracker.sync.BackgroundCheckInService
 import com.familysafety.tracker.sync.CheckInAlarmScheduler
 import com.familysafety.tracker.sync.LocationSyncWorker
 import com.familysafety.tracker.sync.PeriodicLocationWorker
 import com.familysafety.tracker.sync.RealtimeSyncManager
 import com.familysafety.tracker.sync.SyncConnectionState
 import com.familysafety.tracker.util.CircleCrypto
+import com.google.android.gms.location.FusedLocationProviderClient
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
@@ -43,6 +47,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +85,9 @@ class LocationRepository(private val context: Context) {
     private val _familyMembers = MutableStateFlow<List<FamilyMember>>(emptyList())
     val familyMembers: StateFlow<List<FamilyMember>> = _familyMembers.asStateFlow()
 
+    private val _memberLogCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val memberLogCounts: StateFlow<Map<String, Int>> = _memberLogCounts.asStateFlow()
+
     private val _userId: String
     val userId: String get() = _userId
 
@@ -93,6 +102,9 @@ class LocationRepository(private val context: Context) {
 
     private val _isSharingEnabled = MutableStateFlow(true)
     val isSharingEnabled: StateFlow<Boolean> = _isSharingEnabled.asStateFlow()
+
+    private val _isKeepAliveServiceEnabled = MutableStateFlow(true)
+    val isKeepAliveServiceEnabled: StateFlow<Boolean> = _isKeepAliveServiceEnabled.asStateFlow()
 
     private val _isNetworkOnline = MutableStateFlow(false)
     val isNetworkOnline: StateFlow<Boolean> = _isNetworkOnline.asStateFlow()
@@ -170,6 +182,7 @@ class LocationRepository(private val context: Context) {
         val defaultName = Build.MODEL?.takeIf { it.isNotBlank() } ?: "Me"
         _userName.value = prefs.getString("user_name", defaultName) ?: defaultName
         _isSharingEnabled.value = prefs.getBoolean("sharing_enabled", true)
+        _isKeepAliveServiceEnabled.value = prefs.getBoolean("keepalive_service_enabled", true)
         _lastSyncedTime.value = prefs.getLong("last_synced_time", 0L)
 
         val savedPrimary = prefs.getString("primary_circle_code", null)
@@ -193,11 +206,15 @@ class LocationRepository(private val context: Context) {
             onMemberPresenceReceived = { senderId, circleCode, isOnline, ts ->
                 handleRemoteMemberPresence(senderId, circleCode, isOnline, ts)
             },
+            onMemberLogsReceived = { memberId, memberName, circleCode, logs ->
+                handleRemoteMemberLogs(memberId, memberName, circleCode, logs)
+            },
             onConnectedReady = {
                 repoScope.launch {
                     if (!isForeground) return@launch
                     val me = currentUserMember
                     if (_isSharingEnabled.value && me != null) {
+                        val selfLogs = getSelf24hLogs()
                         val sent = realtimeSync.publishLocation(
                             userName = _userName.value,
                             latitude = me.latitude,
@@ -211,6 +228,9 @@ class LocationRepository(private val context: Context) {
                             timestamp = me.lastUpdated,
                             isOnlinePresence = true
                         )
+                        if (selfLogs.isNotEmpty()) {
+                            realtimeSync.publishLogBatch(_userName.value, selfLogs)
+                        }
                         if (sent) {
                             markSyncedNow()
                         }
@@ -236,8 +256,11 @@ class LocationRepository(private val context: Context) {
         repoScope.launch {
             if (needsFreshDeviceIdentity) {
                 locationDao.deleteAllConnectedMembers()
+                locationDao.deleteAllRemoteMemberLogs()
             }
+            pruneOldData()
             loadCachedMembersFromDb()
+            refreshLogCounts()
         }
     }
 
@@ -272,6 +295,7 @@ class LocationRepository(private val context: Context) {
     fun onAppForegrounded() {
         isForeground = true
         checkLocationReadiness()
+        refreshScheduleStatus()
         _isNetworkOnline.value = isOnline()
         refreshCurrentUserLocation()
         realtimeSync.updateCircles(
@@ -279,6 +303,7 @@ class LocationRepository(private val context: Context) {
             _myCircleCode.value,
             connectIfActive = true
         )
+        BackgroundCheckInService.startFromForeground(context)
         startForegroundLoop()
     }
 
@@ -306,7 +331,6 @@ class LocationRepository(private val context: Context) {
                     refreshCurrentUserLocation()
                 }
 
-                // Send lightweight presence heartbeat if GPS hasn't triggered a publish recently
                 val now = System.currentTimeMillis()
                 val me = currentUserMember
                 if (_isSharingEnabled.value && isOnline() && me != null && (now - lastPublishedMillis) >= 28_000L) {
@@ -355,7 +379,6 @@ class LocationRepository(private val context: Context) {
         for (entity in cached) {
             val activity = runCatching { ActivityType.valueOf(entity.activityType) }
                 .getOrDefault(ActivityType.UNKNOWN)
-            // Treat cached members as offline until live presence arrives from broker
             remoteMembersMap.putIfAbsent(
                 entity.userId,
                 FamilyMember(
@@ -391,12 +414,36 @@ class LocationRepository(private val context: Context) {
                 member.isOnline
             }
 
-            val updatedMember = member.copy(
-                isOnline = resolvedOnline,
-                receivedAt = System.currentTimeMillis()
-            )
+            val existing = remoteMembersMap[member.id]
+            val updatedMember = if (existing != null && existing.lastUpdated > member.lastUpdated) {
+                existing.copy(isOnline = resolvedOnline, receivedAt = System.currentTimeMillis())
+            } else {
+                member.copy(isOnline = resolvedOnline, receivedAt = System.currentTimeMillis())
+            }
             remoteMembersMap[member.id] = updatedMember
             locationDao.upsertConnectedMember(updatedMember.toEntity())
+
+            // Save remote live/check-in point to 24h log if within last 24h
+            val cutoff24h = System.currentTimeMillis() - LOG_RETENTION_MS
+            if (member.lastUpdated >= cutoff24h) {
+                locationDao.insertMemberLogs(
+                    listOf(
+                        MemberLogEntity(
+                            memberId = member.id,
+                            latitude = member.latitude,
+                            longitude = member.longitude,
+                            accuracy = member.accuracy,
+                            batteryLevel = member.batteryLevel,
+                            isCharging = member.isCharging,
+                            activityType = member.activityType.name,
+                            timestamp = member.lastUpdated
+                        )
+                    )
+                )
+                locationDao.deleteMemberLogsOlderThan(cutoff24h)
+                refreshLogCounts()
+            }
+
             rebuildMembersFlow()
         }
     }
@@ -423,6 +470,65 @@ class LocationRepository(private val context: Context) {
         }
     }
 
+    private fun handleRemoteMemberLogs(
+        memberId: String,
+        memberName: String,
+        circleCode: String,
+        logs: List<LocationLogEntry>
+    ) {
+        repoScope.launch {
+            val now = System.currentTimeMillis()
+            val cutoff24h = now - LOG_RETENTION_MS
+            val validEntities = logs
+                .filter { it.timestamp >= cutoff24h - CLOCK_SKEW_BUFFER_MS }
+                .map { entry ->
+                    MemberLogEntity(
+                        memberId = memberId,
+                        latitude = entry.latitude,
+                        longitude = entry.longitude,
+                        accuracy = entry.accuracy,
+                        batteryLevel = entry.batteryLevel,
+                        isCharging = entry.isCharging,
+                        activityType = entry.activityType.name,
+                        timestamp = entry.timestamp
+                    )
+                }
+
+            if (validEntities.isNotEmpty()) {
+                locationDao.insertMemberLogs(validEntities)
+                locationDao.deleteMemberLogsOlderThan(cutoff24h)
+
+                val newest = validEntities.maxByOrNull { it.timestamp }
+                val existing = remoteMembersMap[memberId]
+                if (newest != null && (existing == null || newest.timestamp > existing.lastUpdated)) {
+                    val updated = FamilyMember(
+                        id = memberId,
+                        name = existing?.name ?: memberName,
+                        relationship = existing?.relationship ?: "Connected",
+                        latitude = newest.latitude,
+                        longitude = newest.longitude,
+                        accuracy = newest.accuracy,
+                        speedKmh = existing?.speedKmh ?: 0f,
+                        bearing = existing?.bearing ?: 0f,
+                        batteryLevel = newest.batteryLevel,
+                        isCharging = newest.isCharging,
+                        activityType = runCatching { ActivityType.valueOf(newest.activityType) }
+                            .getOrDefault(ActivityType.STILL),
+                        lastUpdated = newest.timestamp,
+                        isOnline = existing?.isOnline ?: false,
+                        isCurrentUser = false,
+                        circleCode = existing?.circleCode?.ifEmpty { circleCode } ?: circleCode,
+                        receivedAt = now
+                    )
+                    remoteMembersMap[memberId] = updated
+                    locationDao.upsertConnectedMember(updated.toEntity())
+                    rebuildMembersFlow()
+                }
+                refreshLogCounts()
+            }
+        }
+    }
+
     private fun registerNetworkObserver() {
         try {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -435,7 +541,7 @@ class LocationRepository(private val context: Context) {
                     repoScope.launch {
                         if (isForeground) {
                             realtimeSync.ensureConnected()
-                            delay(1500L)
+                            delay(1_200L)
                             syncPendingLocations()
                         } else if (_isSharingEnabled.value && locationDao.getUnsyncedLocations().isNotEmpty()) {
                             syncPendingLocations()
@@ -498,11 +604,10 @@ class LocationRepository(private val context: Context) {
             val fusedClient = LocationServices.getFusedLocationProviderClient(context)
             val (batteryPct, isCharging) = readBatteryStatus()
 
-            // 1. Immediate cached lastLocation
             fusedClient.lastLocation.addOnSuccessListener { loc ->
                 if (loc != null) {
                     repoScope.launch {
-                        recordLocation(loc, batteryPct, isCharging, publishNow = isForeground)
+                        recordLocation(loc, batteryPct, isCharging, publishNow = isForeground, forceLog = false)
                     }
                     onLocationFound?.invoke(loc.latitude, loc.longitude)
                 } else {
@@ -510,14 +615,13 @@ class LocationRepository(private val context: Context) {
                 }
             }
 
-            // 2. Fresh high-accuracy real-time fix
             val cts = CancellationTokenSource()
             fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token)
                 .addOnSuccessListener { freshLoc ->
                     if (freshLoc != null) {
                         val (bat, chg) = readBatteryStatus()
                         repoScope.launch {
-                            recordLocation(freshLoc, bat, chg, publishNow = isForeground)
+                            recordLocation(freshLoc, bat, chg, publishNow = isForeground, forceLog = false)
                         }
                         onLocationFound?.invoke(freshLoc.latitude, freshLoc.longitude)
                     }
@@ -535,7 +639,7 @@ class LocationRepository(private val context: Context) {
     ) {
         val best = getLocationManagerFallback() ?: return
         repoScope.launch {
-            recordLocation(best, batteryPct, isCharging, publishNow = isForeground)
+            recordLocation(best, batteryPct, isCharging, publishNow = isForeground, forceLog = false)
         }
         onLocationFound?.invoke(best.latitude, best.longitude)
     }
@@ -557,13 +661,15 @@ class LocationRepository(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private suspend fun fetchBestLocationBlocking(gpsTimeoutMs: Long = 10_000L): Location? {
-        val fusedClient = LocationServices.getFusedLocationProviderClient(context)
-
-        val fresh = withTimeoutOrNull(gpsTimeoutMs) {
+    private suspend fun fetchCurrentLocationWithPriority(
+        fusedClient: FusedLocationProviderClient,
+        priority: Int,
+        timeoutMs: Long
+    ): Location? {
+        return withTimeoutOrNull(timeoutMs) {
             val cts = CancellationTokenSource()
             try {
-                fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, cts.token).await()
+                fusedClient.getCurrentLocation(priority, cts.token).await()
             } catch (ce: CancellationException) {
                 throw ce
             } catch (_: Exception) {
@@ -572,20 +678,33 @@ class LocationRepository(private val context: Context) {
                 cts.cancel()
             }
         }
-        if (fresh != null) return fresh
+    }
 
-        val last = withTimeoutOrNull(3_000L) {
-            try {
-                fusedClient.lastLocation.await()
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                null
-            }
+    @SuppressLint("MissingPermission")
+    private suspend fun fetchBestLocationBlocking(gpsTimeoutMs: Long = 8_000L): Location? {
+        val fusedClient = LocationServices.getFusedLocationProviderClient(context)
+
+        // Stage 1: High-accuracy GPS/Wi-Fi fix
+        val highAcc = fetchCurrentLocationWithPriority(
+            fusedClient,
+            Priority.PRIORITY_HIGH_ACCURACY,
+            timeoutMs = (gpsTimeoutMs / 2L).coerceAtLeast(3_500L)
+        )
+        if (highAcc != null) return highAcc
+
+        // Stage 2: Fast indoor Wi-Fi / Cell tower fix
+        val balanced = fetchCurrentLocationWithPriority(
+            fusedClient,
+            Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+            timeoutMs = (gpsTimeoutMs / 2L).coerceAtLeast(2_500L)
+        )
+        if (balanced != null) return balanced
+
+        // Stage 3: Cached lastLocation / LocationManager fallback
+        val last = withTimeoutOrNull(2_000L) {
+            runCatching { fusedClient.lastLocation.await() }.getOrNull()
         }
-        if (last != null) return last
-
-        return getLocationManagerFallback()
+        return last ?: getLocationManagerFallback()
     }
 
     fun readBatteryStatus(): Pair<Int, Boolean> {
@@ -614,7 +733,8 @@ class LocationRepository(private val context: Context) {
         location: Location,
         batteryLevel: Int,
         isCharging: Boolean,
-        publishNow: Boolean
+        publishNow: Boolean,
+        forceLog: Boolean
     ): Pair<FamilyMember, Long?> = withContext(Dispatchers.IO) {
         val timestamp = System.currentTimeMillis()
         val online = isOnline()
@@ -650,19 +770,47 @@ class LocationRepository(private val context: Context) {
             return@withContext Pair(me, null)
         }
 
-        val entity = OfflineLocationEntity(
-            latitude = location.latitude,
-            longitude = location.longitude,
-            accuracy = location.accuracy,
-            speed = rawSpeed,
-            bearing = bearing,
-            batteryLevel = batteryLevel,
-            isCharging = isCharging,
-            activityType = activityType.name,
-            timestamp = timestamp,
-            isSynced = false
-        )
-        val insertedId = locationDao.insert(entity)
+        // Persist to 24-hour local log if forced (periodic/offline/sync) OR spaced >= 2m OR moved >= 30m
+        val latestLog = locationDao.getLatestMemberLog("user_me")
+        val shouldInsertLog = forceLog || !online || latestLog == null ||
+            (timestamp - latestLog.timestamp) >= 120_000L ||
+            distanceMeters(latestLog.latitude, latestLog.longitude, location.latitude, location.longitude) >= 30f
+
+        if (shouldInsertLog) {
+            locationDao.insertMemberLogs(
+                listOf(
+                    MemberLogEntity(
+                        memberId = "user_me",
+                        latitude = location.latitude,
+                        longitude = location.longitude,
+                        accuracy = location.accuracy,
+                        batteryLevel = batteryLevel,
+                        isCharging = isCharging,
+                        activityType = activityType.name,
+                        timestamp = timestamp
+                    )
+                )
+            )
+            pruneOldData(timestamp)
+            refreshLogCounts()
+        }
+
+        var insertedQueueId: Long? = null
+        if (!online || forceLog || !publishNow) {
+            val entity = OfflineLocationEntity(
+                latitude = location.latitude,
+                longitude = location.longitude,
+                accuracy = location.accuracy,
+                speed = rawSpeed,
+                bearing = bearing,
+                batteryLevel = batteryLevel,
+                isCharging = isCharging,
+                activityType = activityType.name,
+                timestamp = timestamp,
+                isSynced = false
+            )
+            insertedQueueId = locationDao.insert(entity)
+        }
 
         if (publishNow && online) {
             val sent = realtimeSync.publishLocation(
@@ -679,7 +827,9 @@ class LocationRepository(private val context: Context) {
                 isOnlinePresence = isForeground
             )
             if (sent) {
-                locationDao.markAsSynced(listOf(insertedId))
+                if (insertedQueueId != null) {
+                    locationDao.markAsSynced(listOf(insertedQueueId))
+                }
                 markSyncedNow(timestamp)
             } else {
                 scheduleOfflineSync()
@@ -688,7 +838,7 @@ class LocationRepository(private val context: Context) {
             scheduleOfflineSync()
         }
 
-        Pair(me, insertedId)
+        Pair(me, insertedQueueId)
     }
 
     suspend fun sendLocationNow(): Boolean = withContext(Dispatchers.IO) {
@@ -698,12 +848,21 @@ class LocationRepository(private val context: Context) {
 
             _isSyncingNow.value = true
             try {
-                val loc = fetchBestLocationBlocking() ?: return@withContext false
-                val (batteryPct, isCharging) = readBatteryStatus()
-                val (me, _) = recordLocation(loc, batteryPct, isCharging, publishNow = false)
-
                 val online = isOnline()
                 _isNetworkOnline.value = online
+
+                val (loc, preConnected) = coroutineScope {
+                    val locDeferred = async { fetchBestLocationBlocking(8_000L) }
+                    val mqttDeferred = async {
+                        if (online) realtimeSync.ensureConnectedBlocking() else false
+                    }
+                    Pair(locDeferred.await(), mqttDeferred.await())
+                }
+
+                if (loc == null) return@withContext false
+                val (batteryPct, isCharging) = readBatteryStatus()
+                val (me, _) = recordLocation(loc, batteryPct, isCharging, publishNow = false, forceLog = true)
+
                 if (!online) {
                     if (_isSharingEnabled.value) {
                         scheduleOfflineSync()
@@ -711,33 +870,40 @@ class LocationRepository(private val context: Context) {
                     return@withContext false
                 }
 
+                val selfLogs = getSelf24hLogs()
                 val presenceOnline = isForeground && _isSharingEnabled.value
-                val published = realtimeSync.connectAndPublishBlocking(
-                    userName = _userName.value,
-                    member = me,
-                    isOnlinePresence = presenceOnline
-                )
+                val published = if (preConnected || realtimeSync.isConnected()) {
+                    realtimeSync.connectAndPublishBlocking(
+                        userName = _userName.value,
+                        member = me,
+                        isOnlinePresence = presenceOnline,
+                        recentLogs = selfLogs
+                    )
+                } else {
+                    realtimeSync.connectAndPublishBlocking(
+                        userName = _userName.value,
+                        member = me,
+                        isOnlinePresence = presenceOnline,
+                        recentLogs = selfLogs
+                    )
+                }
 
                 if (published) {
-                    val unsynced = locationDao.getUnsyncedLocations()
-                    if (unsynced.isNotEmpty()) {
-                        locationDao.markAsSynced(unsynced.map { it.id })
-                        locationDao.deleteOldSyncedLocations(
-                            System.currentTimeMillis() - 7L * 24 * 3600 * 1000
-                        )
-                    }
+                    markAllUnsyncedAsSynced()
                     markSyncedNow()
+                    prefs.edit().putLong("last_checkin_success_at", System.currentTimeMillis()).apply()
                 } else if (_isSharingEnabled.value) {
                     scheduleOfflineSync()
                 }
 
                 if (!isForeground) {
-                    realtimeSync.disconnectCleanly(publishOffline = true)
+                    realtimeSync.disconnectCleanly(publishOffline = false)
                 }
 
                 published
             } finally {
                 _isSyncingNow.value = false
+                BackgroundCheckInService.refreshNotificationIfRunning(context)
             }
         }
     }
@@ -748,29 +914,40 @@ class LocationRepository(private val context: Context) {
             if (!granted || !_isSharingEnabled.value) return@withContext false
 
             val now = System.currentTimeMillis()
-            val lastAttempt = prefs.getLong("last_checkin_attempt", 0L)
-            if (!isAlarmTriggered && (now - lastAttempt) < 8L * 60L * 1000L) {
+            val lastSuccess = prefs.getLong("last_checkin_success_at", 0L)
+            // Deduplicate only if a previous check-in ACTUALLY SUCCEEDED recently
+            if (!isAlarmTriggered && (now - lastSuccess) < 8L * 60L * 1000L) {
                 if (locationDao.getUnsyncedLocations().isEmpty()) {
                     return@withContext true
                 }
             }
-            prefs.edit().putLong("last_checkin_attempt", now).apply()
 
-            val loc = fetchBestLocationBlocking(
-                gpsTimeoutMs = if (isAlarmTriggered) 7_000L else 10_000L
-            )
+            val online = isOnline()
+            _isNetworkOnline.value = online
+
+            // Run GPS fix and MQTT connection IN PARALLEL so check-in completes in 2-5 seconds
+            val (loc, _) = coroutineScope {
+                val locDeferred = async {
+                    fetchBestLocationBlocking(
+                        gpsTimeoutMs = if (isAlarmTriggered) 7_000L else 9_000L
+                    )
+                }
+                val mqttDeferred = async {
+                    if (online) realtimeSync.ensureConnectedBlocking() else false
+                }
+                Pair(locDeferred.await(), mqttDeferred.await())
+            }
+
             if (loc == null) {
-                if (isOnline()) {
+                if (online) {
                     return@withContext syncPendingLocationsInternal() > 0
                 }
                 return@withContext false
             }
 
             val (batteryPct, isCharging) = readBatteryStatus()
-            val (me, _) = recordLocation(loc, batteryPct, isCharging, publishNow = false)
+            val (me, _) = recordLocation(loc, batteryPct, isCharging, publishNow = false, forceLog = true)
 
-            val online = isOnline()
-            _isNetworkOnline.value = online
             if (!online) {
                 scheduleOfflineSync()
                 return@withContext false
@@ -778,22 +955,19 @@ class LocationRepository(private val context: Context) {
 
             _isSyncingNow.value = true
             try {
+                val selfLogs = getSelf24hLogs()
                 val presenceOnline = isForeground
                 val published = realtimeSync.connectAndPublishBlocking(
                     userName = _userName.value,
                     member = me,
-                    isOnlinePresence = presenceOnline
+                    isOnlinePresence = presenceOnline,
+                    recentLogs = selfLogs
                 )
 
                 if (published) {
-                    val unsynced = locationDao.getUnsyncedLocations()
-                    if (unsynced.isNotEmpty()) {
-                        locationDao.markAsSynced(unsynced.map { it.id })
-                        locationDao.deleteOldSyncedLocations(
-                            System.currentTimeMillis() - 7L * 24 * 3600 * 1000
-                        )
-                    }
+                    markAllUnsyncedAsSynced()
                     markSyncedNow()
+                    prefs.edit().putLong("last_checkin_success_at", System.currentTimeMillis()).apply()
                 } else {
                     scheduleOfflineSync()
                 }
@@ -805,8 +979,83 @@ class LocationRepository(private val context: Context) {
                 published
             } finally {
                 _isSyncingNow.value = false
+                BackgroundCheckInService.refreshNotificationIfRunning(context)
             }
         }
+    }
+
+    private suspend fun markAllUnsyncedAsSynced() {
+        val unsynced = locationDao.getUnsyncedLocations()
+        if (unsynced.isNotEmpty()) {
+            locationDao.markAsSynced(unsynced.map { it.id })
+        }
+        pruneOldData()
+    }
+
+    private suspend fun pruneOldData(now: Long = System.currentTimeMillis()) {
+        val cutoff24h = now - LOG_RETENTION_MS
+        locationDao.deleteOldSyncedLocations(cutoff24h)
+        // Keep unsynced logs up to 48 hours if completely disconnected
+        locationDao.deleteOfflinePointsOlderThan(now - (48L * 60L * 60L * 1000L))
+        locationDao.deleteMemberLogsOlderThan(cutoff24h)
+    }
+
+    private suspend fun getSelf24hLogs(): List<LocationLogEntry> {
+        val cutoff24h = System.currentTimeMillis() - LOG_RETENTION_MS
+        val storedLogs = locationDao.getMemberLogsSince("user_me", cutoff24h)
+        val unsynced = locationDao.getUnsyncedLocationsSince(cutoff24h)
+
+        val merged = LinkedHashMap<Long, LocationLogEntry>()
+        for (entity in storedLogs) {
+            merged[entity.timestamp] = LocationLogEntry(
+                latitude = entity.latitude,
+                longitude = entity.longitude,
+                accuracy = entity.accuracy,
+                batteryLevel = entity.batteryLevel,
+                isCharging = entity.isCharging,
+                activityType = runCatching { ActivityType.valueOf(entity.activityType) }
+                    .getOrDefault(ActivityType.STILL),
+                timestamp = entity.timestamp
+            )
+        }
+        for (entity in unsynced) {
+            merged.putIfAbsent(
+                entity.timestamp,
+                LocationLogEntry(
+                    latitude = entity.latitude,
+                    longitude = entity.longitude,
+                    accuracy = entity.accuracy,
+                    batteryLevel = entity.batteryLevel,
+                    isCharging = entity.isCharging,
+                    activityType = runCatching { ActivityType.valueOf(entity.activityType) }
+                        .getOrDefault(ActivityType.STILL),
+                    timestamp = entity.timestamp
+                )
+            )
+        }
+        return merged.values.sortedBy { it.timestamp }.takeLast(120)
+    }
+
+    suspend fun getLogsForMember24h(memberId: String): List<LocationLogEntry> = withContext(Dispatchers.IO) {
+        val cutoff24h = System.currentTimeMillis() - LOG_RETENTION_MS
+        locationDao.getMemberLogsSince(memberId, cutoff24h).map { entity ->
+            LocationLogEntry(
+                latitude = entity.latitude,
+                longitude = entity.longitude,
+                accuracy = entity.accuracy,
+                batteryLevel = entity.batteryLevel,
+                isCharging = entity.isCharging,
+                activityType = runCatching { ActivityType.valueOf(entity.activityType) }
+                    .getOrDefault(ActivityType.STILL),
+                timestamp = entity.timestamp
+            )
+        }
+    }
+
+    private suspend fun refreshLogCounts() {
+        val cutoff24h = System.currentTimeMillis() - LOG_RETENTION_MS
+        val counts = locationDao.getLogCountsSince(cutoff24h)
+        _memberLogCounts.value = counts.associate { it.memberId to it.logCount }
     }
 
     private fun markSyncedNow(timestamp: Long = System.currentTimeMillis()) {
@@ -860,8 +1109,10 @@ class LocationRepository(private val context: Context) {
         prefs.edit().putBoolean("sharing_enabled", enabled).apply()
         if (enabled) {
             CheckInAlarmScheduler.scheduleNext15MinAlarm(context, forceReschedule = true)
+            BackgroundCheckInService.startFromForeground(context)
         } else {
             CheckInAlarmScheduler.cancelAlarm(context)
+            BackgroundCheckInService.stop(context)
         }
         refreshScheduleStatus()
         repoScope.launch {
@@ -897,6 +1148,16 @@ class LocationRepository(private val context: Context) {
         }
     }
 
+    fun setKeepAliveServiceEnabled(enabled: Boolean) {
+        _isKeepAliveServiceEnabled.value = enabled
+        prefs.edit().putBoolean("keepalive_service_enabled", enabled).apply()
+        if (enabled && _isSharingEnabled.value) {
+            BackgroundCheckInService.startFromForeground(context)
+        } else {
+            BackgroundCheckInService.stop(context)
+        }
+    }
+
     fun joinCircle(rawInput: String): JoinCircleResult {
         val normalized = CircleCrypto.normalizeCode(rawInput) ?: return JoinCircleResult.InvalidCode
         val currentSet = _connectedCircles.value.toMutableSet()
@@ -904,8 +1165,6 @@ class LocationRepository(private val context: Context) {
             return JoinCircleResult.AlreadyJoined(normalized)
         }
 
-        // If user has no remote members yet, switch primary circle directly to the scanned/entered code
-        // so both users share the exact same circle QR & code.
         var oldPrimaryToClear: String? = null
         if (remoteMembersMap.isEmpty()) {
             val oldPrimary = _myCircleCode.value
@@ -957,7 +1216,10 @@ class LocationRepository(private val context: Context) {
                 realtimeSync.publishPresence(false, setOf(oldPrimary))
                 realtimeSync.clearRetainedForCircle(oldPrimary)
                 locationDao.deleteMembersByCircle(oldPrimary)
+                val removedIds = remoteMembersMap.values.filter { it.circleCode == oldPrimary }.map { it.id }
+                removedIds.forEach { locationDao.deleteLogsForMember(it) }
                 remoteMembersMap.entries.removeAll { it.value.circleCode == oldPrimary }
+                refreshLogCounts()
                 rebuildMembersFlow()
             }
             realtimeSync.updateCircles(updatedSet, newCode, connectIfActive = isForeground)
@@ -969,6 +1231,8 @@ class LocationRepository(private val context: Context) {
         rebuildMembersFlow()
         repoScope.launch {
             locationDao.deleteConnectedMember(memberId)
+            locationDao.deleteLogsForMember(memberId)
+            refreshLogCounts()
             if (removed != null && removed.circleCode.isNotEmpty()) {
                 val stillHasMembersInCircle = remoteMembersMap.values.any { it.circleCode == removed.circleCode }
                 if (!stillHasMembersInCircle && removed.circleCode != _myCircleCode.value) {
@@ -1004,6 +1268,8 @@ class LocationRepository(private val context: Context) {
                 oldCircles.forEach { realtimeSync.clearRetainedForCircle(it) }
             }
             locationDao.deleteAllConnectedMembers()
+            locationDao.deleteAllRemoteMemberLogs()
+            refreshLogCounts()
             realtimeSync.updateCircles(newSet, freshCode, connectIfActive = isForeground)
         }
     }
@@ -1061,28 +1327,57 @@ class LocationRepository(private val context: Context) {
                 receivedAt = System.currentTimeMillis()
             )
 
+            // Ensure all unsynced offline entries from last 24h are stored in self logs & shared
+            val cutoff24h = System.currentTimeMillis() - LOG_RETENTION_MS
+            val offlineLogEntities = unsynced
+                .filter { it.timestamp >= cutoff24h }
+                .map {
+                    MemberLogEntity(
+                        memberId = "user_me",
+                        latitude = it.latitude,
+                        longitude = it.longitude,
+                        accuracy = it.accuracy,
+                        batteryLevel = it.batteryLevel,
+                        isCharging = it.isCharging,
+                        activityType = it.activityType,
+                        timestamp = it.timestamp
+                    )
+                }
+            if (offlineLogEntities.isNotEmpty()) {
+                locationDao.insertMemberLogs(offlineLogEntities)
+                refreshLogCounts()
+            }
+
+            val selfLogs24h = getSelf24hLogs()
             val published = realtimeSync.connectAndPublishBlocking(
                 userName = _userName.value,
                 member = latestMember,
-                isOnlinePresence = isForeground
+                isOnlinePresence = isForeground,
+                recentLogs = selfLogs24h
             )
 
             if (!isForeground) {
-                realtimeSync.disconnectCleanly(publishOffline = true)
+                realtimeSync.disconnectCleanly(publishOffline = false)
             }
 
             if (published) {
                 locationDao.markAsSynced(unsynced.map { it.id })
-                locationDao.deleteOldSyncedLocations(
-                    System.currentTimeMillis() - 7L * 24 * 3600 * 1000
-                )
+                pruneOldData()
                 markSyncedNow()
+                prefs.edit().putLong("last_checkin_success_at", System.currentTimeMillis()).apply()
                 return unsynced.size
             }
             return 0
         } finally {
             _isSyncingNow.value = false
+            BackgroundCheckInService.refreshNotificationIfRunning(context)
         }
+    }
+
+    private fun distanceMeters(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Float {
+        val results = FloatArray(1)
+        Location.distanceBetween(lat1, lon1, lat2, lon2, results)
+        return results[0]
     }
 
     private fun FamilyMember.toEntity(): ConnectedMemberEntity {
@@ -1103,5 +1398,10 @@ class LocationRepository(private val context: Context) {
             isOnline = isOnline,
             receivedAt = receivedAt
         )
+    }
+
+    companion object {
+        const val LOG_RETENTION_MS = 24L * 60L * 60L * 1000L
+        private const val CLOCK_SKEW_BUFFER_MS = 60L * 60L * 1000L
     }
 }

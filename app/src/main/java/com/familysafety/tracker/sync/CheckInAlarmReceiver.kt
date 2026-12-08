@@ -31,19 +31,21 @@ class CheckInAlarmReceiver : BroadcastReceiver() {
                 "FamilySafety:CheckInAlarmWakeLock"
             )?.apply {
                 setReferenceCounted(false)
-                acquire(25_000L)
+                acquire(22_000L)
             }
         }.getOrNull()
 
         val pendingResult = goAsync()
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val completed = withTimeoutOrNull(18_000L) {
+                // Parallel GPS + MQTT typically finishes in 2-5 seconds
+                val synced = withTimeoutOrNull(14_000L) {
                     repository.performPeriodicCheckIn(isAlarmTriggered = true)
                 }
-                if (completed == null) {
+                if (synced != true) {
                     repository.scheduleOfflineSync()
                 }
+                BackgroundCheckInService.refreshNotificationIfRunning(context)
             } catch (e: Exception) {
                 e.printStackTrace()
             } finally {

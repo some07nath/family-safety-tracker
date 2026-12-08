@@ -36,6 +36,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -81,6 +82,7 @@ fun SettingsScreen(
     val myCircleCode by repository.myCircleCode.collectAsState()
     val connectedCircles by repository.connectedCircles.collectAsState()
     val isSharingEnabled by repository.isSharingEnabled.collectAsState()
+    val isKeepAliveServiceEnabled by repository.isKeepAliveServiceEnabled.collectAsState()
     val hasBackgroundLocationPermission by repository.hasBackgroundLocationPermission.collectAsState()
     val isSyncingNow by repository.isSyncingNow.collectAsState()
     val lastSyncedTime by repository.lastSyncedTime.collectAsState()
@@ -179,6 +181,40 @@ fun SettingsScreen(
                             text = "Next auto check-in: ${TimeFormatUtils.formatClockTime(nextCheckInTime)}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                        )
+                    }
+
+                    HorizontalDivider(
+                        modifier = Modifier.padding(vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 8.dp)
+                        ) {
+                            Text(
+                                text = "Keep-Alive Background Monitor",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Text(
+                                text = "Keeps a silent foreground monitor active so Xiaomi, Realme, Vivo, Samsung, and Android Doze do not delay 15-minute intervals when the screen is off.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                            )
+                        }
+                        Switch(
+                            checked = isKeepAliveServiceEnabled,
+                            onCheckedChange = { repository.setKeepAliveServiceEnabled(it) },
+                            colors = SwitchDefaults.colors(checkedThumbColor = PrimaryBlue)
                         )
                     }
 

@@ -2,6 +2,7 @@ package com.familysafety.tracker.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -25,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
 import com.familysafety.tracker.FamilySafetyApp
+import com.familysafety.tracker.sync.BackgroundCheckInService
 import com.familysafety.tracker.ui.screens.FamilyListScreen
 import com.familysafety.tracker.ui.screens.SettingsScreen
 import com.familysafety.tracker.ui.theme.FamilySafetyTheme
@@ -37,10 +39,15 @@ class MainActivity : ComponentActivity() {
     ) { permissions ->
         val fineGranted = permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true
         val coarseGranted = permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        val notificationGranted = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            permissions[Manifest.permission.POST_NOTIFICATIONS] == true
         val repository = FamilySafetyApp.instance.repository
-        repository.checkLocationReadiness()
+        val (hasLocation, _) = repository.checkLocationReadiness()
         if (fineGranted || coarseGranted) {
             repository.refreshCurrentUserLocation()
+            BackgroundCheckInService.startFromForeground(this)
+        } else if (notificationGranted && hasLocation) {
+            BackgroundCheckInService.startFromForeground(this)
         }
     }
 
@@ -118,10 +125,17 @@ class MainActivity : ComponentActivity() {
         val hasCoarse = ContextCompat.checkSelfPermission(
             this, Manifest.permission.ACCESS_COARSE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
+        val needsNotifications = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) != PackageManager.PERMISSION_GRANTED
 
         if (!hasFine && !hasCoarse) {
             launchLocationPermissionPrompt()
         } else {
+            if (needsNotifications) {
+                locationPermissionLauncher.launch(arrayOf(Manifest.permission.POST_NOTIFICATIONS))
+            }
             val repository = FamilySafetyApp.instance.repository
             repository.checkLocationReadiness()
             repository.refreshCurrentUserLocation()
@@ -129,11 +143,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun launchLocationPermissionPrompt() {
-        locationPermissionLauncher.launch(
-            arrayOf(
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            )
+        val permissions = mutableListOf(
+            Manifest.permission.ACCESS_FINE_LOCATION,
+            Manifest.permission.ACCESS_COARSE_LOCATION
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotifications = ContextCompat.checkSelfPermission(
+                this, Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasNotifications) {
+                permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        locationPermissionLauncher.launch(permissions.toTypedArray())
     }
 }
